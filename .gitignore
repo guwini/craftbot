@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+config.json
+config.local.json
+.auth/
+
+# Runtime data, logs, and generated reports
+tmp/
+.craftbot/
+*.log
+npm-debug.log*
+
+# Local tool state and OS/editor files
+.freebuff/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

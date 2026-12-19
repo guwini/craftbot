@@ -1,0 +1,78 @@
+{
+  "server": {
+    "host": "localhost",
+    "port": 25565,
+    "username": "CraftBot",
+    "version": "26.4",
+    "auto_connect": false
+  },
+  "agent": {
+    "role": "player"
+  },
+  "data_dir": "~/.craftbot",
+  "humanize": {
+    "enabled": true,
+    "reaction_delay_ms": 180,
+    "action_delay_ms": 120,
+    "container_delay_ms": 120,
+    "max_yaw_speed_deg_per_sec": 240,
+    "max_pitch_speed_deg_per_sec": 180,
+    "attack_cooldown_ms": 650
+  },
+  "limits": {
+    "max_steps": 400,
+    "job_timeout_ms": 180000,
+    "no_progress_seconds": 30,
+    "max_reach": 4.5,
+    "entity_reach": 3.5,
+    "max_wait_ms": 60000,
+    "chat_length": 256,
+    "max_scan_radius": 48
+  },
+  "perception": {
+    "mode": "standard",
+    "horizontal_fov_deg": 110,
+    "vertical_fov_deg": 80,
+    "near_radius": 2.5,
+    "block_view_distance": 32,
+    "entity_view_distance": 48,
+    "max_visible_cells": 24000,
+    "refresh_ms": 750,
+    "memory_half_life_s": 300,
+    "screenshot": {
+      "enabled": false,
+      "max_per_session": 4,
+      "chrome_path": "",
+      "width": 1024,
+      "height": 576,
+      "view_distance": 4,
+      "port": 3199
+    }
+  },
+  "events": {
+    "max_queue": 500,
+    "wait_default_ms": 25000,
+    "wait_max_ms": 55000,
+    "notifications": true
+  },
+  "watchers": {
+    "tick_ms": 500,
+    "default_cooldown_ms": 3000
+  },
+  "library": {
+    "alias_ttl_days": 30,
+    "curator_change_budget": 5,
+    "auto_rollback": {
+      "enabled": true,
+      "runs": 3
+    },
+    "analysis": {
+      "min_support": 2,
+      "ngram_min_len": 2,
+      "ngram_max_len": 5,
+      "min_real_uses": 5,
+      "flaky_window": 10,
+      "similarity_threshold": 0.8
+    }
+  }
+}

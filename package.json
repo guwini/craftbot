@@ -1,0 +1,52 @@
+{
+  "name": "craftbot",
+  "version": "0.1.0",
+  "description": "MCP server that lets an LLM play Minecraft through a human-like Player API and maintain its own skill library.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=26"
+  },
+  "bin": {
+    "craftbot": "dist/index.js"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "acorn": "8.19.2",
+    "acorn-walk": "8.3.5",
+    "better-sqlite3": "13.2.0",
+    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/e8c58c85d54b281bf0d93a18a27b38bf659a9d5f",
+    "mineflayer": "https://codeload.github.com/VolmitSoftware/mineflayer/tar.gz/9257eb282d4429ff700a9f00d3a943a5549cf079",
+    "mineflayer-pathfinder": "2.4.5",
+    "simple-git": "4.3.0",
+    "vec3": "0.1.10",
+    "zod": "4.6.7"
+  },
+  "optionalDependencies": {
+    "prismarine-viewer": "1.33.0",
+    "puppeteer-core": "26.3.0"
+  },
+  "overrides": {
+    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/e8c58c85d54b281bf0d93a18a27b38bf659a9d5f",
+    "minecraft-protocol": "https://codeload.github.com/VolmitSoftware/node-minecraft-protocol/tar.gz/28a372c855c6f7d7b246bf0e38af41f3a89ca765",
+    "prismarine-chunk": "https://codeload.github.com/VolmitSoftware/prismarine-chunk/tar.gz/1396cfd968654dc932b7eaf0a496787075862f0b",
+    "prismarine-item": "https://codeload.github.com/VolmitSoftware/prismarine-item/tar.gz/fceda3be1e8bed07b52d83abe19dfb9b7a4eae85",
+    "prismarine-physics": "https://codeload.github.com/VolmitSoftware/prismarine-physics/tar.gz/7903a28bd3f9045a6e5db9c01a4d2cfb66a1b202",
+    "prismarine-windows": "https://codeload.github.com/VolmitSoftware/prismarine-windows/tar.gz/d75a506daa080d10f2045036cd0568a1db604535"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "26.6.12",
+    "eslint": "9.39.5",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0",
+    "vitest": "5.1.2"
+  }
+}
