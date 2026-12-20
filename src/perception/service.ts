@@ -21,6 +21,7 @@ import {
 } from '../util/geometry.js';
 import type { Goal, NoteEntry, WorldMemory } from '../memory/worldMemory.js';
 import type { ObservedBlock, ObservedBlockInput, ObservedEntity, ObservedMap, EntityKind } from './observedMap.js';
+import { classifyFootingColumn, footingOffsets, formatFooting, type FootingCell } from './footing.js';
 import { formatStatus, type EquipmentView, type HotbarSlot, type RawStatus } from './profile.js';
 import { interpretSound } from './sounds.js';
 import {
@@ -44,6 +45,22 @@ interface BlockHandleEntry {
 interface EntityHandleEntry {
   handle: string;
   lastSeenAt: number;
+}
+
+interface CachedBlockInfo {
+  name: string | null;
+  opaque: boolean;
+  at: number;
+}
+
+interface LastSweep {
+  key: string;
+  blocks: ObservedBlockInput[];
+  entities: ObservedEntity[];
+  stepCount: number;
+  truncated: boolean;
+  visited: number;
+  signature: string;
 }
 
 export interface ActionResultBase {
@@ -80,6 +97,11 @@ export class PerceptionService {
   private lastRefreshAt = 0;
   private lastBlockRefreshAt = 0;
   private lastBlockPose: { x: number; y: number; z: number; yaw: number; pitch: number; dimension: string } | null = null;
+  private readonly blockInfoCache = new Map<string, CachedBlockInfo>();
+  private blockInfoDimension = '';
+  private readonly blockInfoTtlMs = 5000;
+  private lastSweep: LastSweep | null = null;
+  private readonly lastQuery = new Map<string, { signature: string; repeats: number }>();
   private visibleBlocks: ObservedBlockInput[] = [];
   private visibleEntityHandles = new Set<string>();
   private hostileInView = new Set<string>();
@@ -132,19 +154,68 @@ export class PerceptionService {
     return eye ? new Vec3(eye.x, eye.y, eye.z) : new Vec3(0, 0, 0);
   }
 
-  private opaqueOracle(bot: Bot, cache?: Map<string, BotBlock | null>): (x: number, y: number, z: number) => boolean {
-    return (x, y, z) => {
-      const key = `${x},${y},${z}`;
-      let block: BotBlock | null;
-      if (cache && cache.has(key)) {
-        block = cache.get(key) ?? null;
-      } else {
-        block = bot.blockAt(new Vec3(x, y, z));
-        cache?.set(key, block);
-      }
-      if (!block) return true;
-      return !isVisionTransparent(block);
-    };
+  private cachedBlockInfo(bot: Bot, x: number, y: number, z: number, now = Date.now()): CachedBlockInfo {
+    const key = `${x},${y},${z}`;
+    const cached = this.blockInfoCache.get(key);
+    if (cached && now - cached.at <= this.blockInfoTtlMs) return cached;
+    const block = bot.blockAt(new Vec3(x, y, z));
+    const info: CachedBlockInfo = block
+      ? { name: block.name, opaque: !isVisionTransparent(block), at: now }
+      : { name: null, opaque: true, at: now };
+    if (this.blockInfoCache.size >= 60000) this.blockInfoCache.clear();
+    this.blockInfoCache.set(key, info);
+    return info;
+  }
+
+  private syncBlockCacheDimension(dimension: string): void {
+    if (this.blockInfoDimension === dimension) return;
+    this.blockInfoCache.clear();
+    this.blockInfoDimension = dimension;
+    this.lastBlockPose = null;
+    this.lastSweep = null;
+  }
+
+  private opaqueOracle(bot: Bot, now = Date.now()): (x: number, y: number, z: number) => boolean {
+    return (x, y, z) => this.cachedBlockInfo(bot, x, y, z, now).opaque;
+  }
+
+  private isSolidBlockName(name: string): boolean {
+    if (name === 'air' || name === 'cave_air' || name === 'void_air' || name === 'water' || name === 'flowing_water' || name === 'lava' || name === 'flowing_lava') return false;
+    const data = this.mcData.blocksByName[name];
+    return data?.boundingBox === 'block';
+  }
+
+  private rememberBlockInfo(position: Vec3Like, name: string): void {
+    const x = Math.floor(position.x);
+    const y = Math.floor(position.y);
+    const z = Math.floor(position.z);
+    const data = this.mcData.blocksByName[name];
+    const transparent = (data as { transparent?: boolean } | undefined)?.transparent;
+    const opaque = !isVisionTransparent({
+      name,
+      ...(data?.boundingBox ? { boundingBox: data.boundingBox } : {}),
+      ...(transparent !== undefined ? { transparent } : {}),
+    });
+    this.blockInfoCache.set(`${x},${y},${z}`, { name, opaque, at: Date.now() });
+  }
+
+  private invalidateBlockInfo(position: Vec3Like): void {
+    this.blockInfoCache.delete(`${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`);
+  }
+
+  private repeatNote(key: string, signature: string): { unchanged?: boolean; repeat_count?: number; hint?: string } {
+    const prev = this.lastQuery.get(key);
+    if (prev && prev.signature === signature) {
+      prev.repeats += 1;
+      return {
+        unchanged: true,
+        repeat_count: prev.repeats,
+        hint: 'Same result as the previous call. Move, look elsewhere, or act on what you already have instead of repeating this query.',
+      };
+    }
+    if (this.lastQuery.size > 200) this.lastQuery.clear();
+    this.lastQuery.set(key, { signature, repeats: 1 });
+    return {};
   }
 
   private biomeName(bot: Bot): string {
@@ -236,7 +307,10 @@ export class PerceptionService {
   status(): Record<string, unknown> {
     const raw = this.rawStatus();
     if (!raw) return { ok: false, reason: 'not_connected', connected: false };
-    return formatStatus(raw, this.mode);
+    const formatted = formatStatus(raw, this.mode);
+    const footing = this.footing();
+    if (footing) formatted.footing = footing;
+    return formatted;
   }
 
   // ---------- Handles ----------
@@ -310,7 +384,7 @@ export class PerceptionService {
   }
 
   /** Refresh observed blocks and entities from the current first-person view. */
-  refresh(force = false): void {
+  refresh(force = false, persist = true): void {
     const bot = this.getBot();
     if (!bot || !this.isConnected() || !bot.entity?.position) return;
     const now = Date.now();
@@ -318,22 +392,22 @@ export class PerceptionService {
     const pose = this.pose();
     if (!pose) return;
     const dimension = this.dimension();
+    this.syncBlockCacheDimension(dimension);
     const yaw = pose.yaw;
     const pitch = pose.pitch;
     const feet = bot.entity.position;
 
     // Blocks: flood-fill culling inside the FOV. Expensive, so reuse unless
-    // the pose changed enough to matter.
+    // the pose changed enough to matter. Standing still does not re-scan.
     const movedEnough = !this.lastBlockPose
       || this.lastBlockPose.dimension !== dimension
       || Math.hypot(feet.x - this.lastBlockPose.x, feet.z - this.lastBlockPose.z) > 0.75
       || Math.abs(feet.y - this.lastBlockPose.y) > 0.75
       || Math.abs(yaw - this.lastBlockPose.yaw) > 0.12
       || Math.abs(pitch - this.lastBlockPose.pitch) > 0.12;
-    const blockCache = new Map<string, BotBlock | null>();
-    const opaque = this.opaqueOracle(bot, blockCache);
+    const opaque = this.opaqueOracle(bot, now);
 
-    if (force || movedEnough || now - this.lastBlockRefreshAt >= this.config.perception.refresh_ms) {
+    if (force || movedEnough) {
       const flood = floodVisibleBlocks({
         pose,
         config: this.visCfg,
@@ -342,21 +416,16 @@ export class PerceptionService {
       });
       const visible: ObservedBlockInput[] = [];
       for (const b of flood.blocks) {
-        const key = `${b.x},${b.y},${b.z}`;
-        let block = blockCache.get(key);
-        if (block === undefined) {
-          block = bot.blockAt(new Vec3(b.x, b.y, b.z));
-          blockCache.set(key, block);
-        }
-        if (!block || isVisionTransparent(block)) continue;
-        visible.push({ x: b.x, y: b.y, z: b.z, name: block.name });
+        const info = this.cachedBlockInfo(bot, b.x, b.y, b.z, now);
+        if (info.name === null || !info.opaque) continue;
+        visible.push({ x: b.x, y: b.y, z: b.z, name: info.name });
       }
       this.visibleBlocks = visible;
       this.floodTruncated = flood.truncated;
       this.floodVisited = flood.visitedCells;
       this.lastBlockRefreshAt = now;
       this.lastBlockPose = { x: feet.x, y: feet.y, z: feet.z, yaw, pitch, dimension };
-      this.observed.upsertBlocks(dimension, visible, now);
+      if (persist) this.observed.upsertBlocks(dimension, visible, now);
     }
 
     // Entities: FOV + DDA line-of-sight each refresh.
@@ -524,11 +593,15 @@ export class PerceptionService {
     const resolvedName = name ?? this.blockNameAt(position);
     if (!resolvedName) return null;
     this.observed.updateBlock(dimension, position, resolvedName);
+    this.rememberBlockInfo(position, resolvedName);
+    this.lastSweep = null;
     return this.issueBlockHandle(dimension, position);
   }
 
   noteBlockRemoved(position: Vec3Like): void {
     this.observed.removeBlock(this.dimension(), position.x, position.y, position.z);
+    this.invalidateBlockInfo(position);
+    this.lastSweep = null;
   }
 
   resolveEntitySnapshot(handle: string, requireVisible = true): EntitySnapshot | null {
@@ -564,49 +637,79 @@ export class PerceptionService {
     return relativeTo(bot.entity.position, yaw ?? pose.yaw, record);
   }
 
-  // ---------- Scene queries ----------
+  // ---------- Local terrain cues ----------
 
-  async lookAround(ctx?: JobContext | null): Promise<Record<string, unknown>> {
-    this.refresh(false);
+  /** Local terrain cues from blocks the bot can already see or feel beside it. */
+  footing(): string | null {
     const bot = this.getBot();
     const pose = this.pose();
-    if (!bot || !pose || !this.isConnected()) return { ok: false, reason: 'not_connected' };
-    const dimension = this.dimension();
-    const baseYaw = pose.yaw;
-    const basePitch = pose.pitch;
-    const sweepPitch = 0.2;
-    // Turn in steps no wider than the horizontal FOV so every direction is seen.
-    const stepCount = Math.max(4, Math.min(12, Math.ceil(360 / Math.max(45, this.visCfg.horizontalFovDeg * 0.9))));
-    const seenBlocks = new Map<string, { x: number; y: number; z: number; name: string }>();
-    const seenEntities = new Map<string, ObservedEntity>();
-    const collectView = (): void => {
-      for (const b of this.visibleBlocks) {
-        if (b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air') continue;
-        seenBlocks.set(`${b.x},${b.y},${b.z}`, { x: b.x, y: b.y, z: b.z, name: b.name });
-      }
-      const now = Date.now();
-      for (const record of this.observed.listEntities(dimension, { inViewOnly: true, limit: 40, now })) {
-        seenEntities.set(record.handle, record);
-      }
-    };
-    this.refresh(true);
-    collectView();
-    for (let i = 1; i < stepCount; i += 1) {
-      throwIfInterrupted(ctx);
-      const targetYaw = baseYaw + (i * Math.PI * 2) / stepCount;
-      await this.humanizer.smoothLook(bot, targetYaw, sweepPitch, ctx);
-      this.refresh(true);
-      collectView();
-    }
-    throwIfInterrupted(ctx);
-    // Return to the original view so the bot's facing stays predictable.
-    await this.humanizer.smoothLook(bot, baseYaw, basePitch, ctx);
-    this.refresh(true);
+    if (!bot || !pose || !this.isConnected() || !bot.entity?.position) return null;
+    const p = bot.entity.position;
+    const fx = Math.floor(p.x);
+    const fy = Math.floor(p.y);
+    const fz = Math.floor(p.z);
+    const entries = footingOffsets(pose.yaw).map(({ label, dx, dz }) => {
+      const cx = fx + dx;
+      const cz = fz + dz;
+      const cellAt = (dy: number): FootingCell => {
+        const block = bot.blockAt(new Vec3(cx, fy + dy, cz));
+        if (!block) return { solid: false, liquid: null, name: null, unknown: true };
+        if (block.name === 'water' || block.name === 'flowing_water') return { solid: false, liquid: 'water', name: block.name };
+        if (block.name === 'lava' || block.name === 'flowing_lava') return { solid: false, liquid: 'lava', name: block.name };
+        return { solid: this.isSolidBlockName(block.name), liquid: null, name: block.name };
+      };
+      return { label, column: classifyFootingColumn(cellAt) };
+    });
+    return formatFooting(entries);
+  }
 
+  /** True when moving in this control direction is blocked by a one-block step. */
+  stepAhead(forward: number, strafe: number): { step_up: boolean; block: string | null } {
+    const bot = this.getBot();
+    const pose = this.pose();
+    if (!bot || !pose || !this.isConnected() || !bot.entity?.position) return { step_up: false, block: null };
+    if (Math.abs(forward) < 0.05 && Math.abs(strafe) < 0.05) return { step_up: false, block: null };
+    const forwardX = -Math.sin(pose.yaw);
+    const forwardZ = Math.cos(pose.yaw);
+    const rightX = -Math.cos(pose.yaw);
+    const rightZ = -Math.sin(pose.yaw);
+    let mx = forwardX * forward + rightX * strafe;
+    let mz = forwardZ * forward + rightZ * strafe;
+    const len = Math.hypot(mx, mz);
+    if (len < 1e-6) return { step_up: false, block: null };
+    mx /= len;
+    mz /= len;
+    const dx = Math.round(mx);
+    const dz = Math.round(mz);
+    if (dx === 0 && dz === 0) return { step_up: false, block: null };
+    const p = bot.entity.position;
+    const fx = Math.floor(p.x);
+    const fy = Math.floor(p.y);
+    const fz = Math.floor(p.z);
+    const wall = bot.blockAt(new Vec3(fx + dx, fy, fz + dz));
+    if (!wall || !this.isSolidBlockName(wall.name)) return { step_up: false, block: null };
+    const above = bot.blockAt(new Vec3(fx + dx, fy + 1, fz + dz));
+    const headroom = bot.blockAt(new Vec3(fx, fy + 1, fz));
+    if ((above && this.isSolidBlockName(above.name)) || (headroom && this.isSolidBlockName(headroom.name))) {
+      return { step_up: false, block: wall.name };
+    }
+    return { step_up: true, block: wall.name };
+  }
+
+  private buildLookAroundResult(
+    seenBlocks: ObservedBlockInput[],
+    seenEntities: ObservedEntity[],
+    bot: Bot,
+    pose: ViewPose,
+    stepCount: number,
+    truncated: boolean,
+    visited: number,
+  ): { result: Record<string, unknown>; signature: string } {
+    const dimension = this.dimension();
     const feet = bot.entity.position;
-    const yaw = baseYaw;
+    const yaw = pose.yaw;
     const groups = new Map<string, { name: string; count: number; nearest: { pos: Vec3Like; distance: number } }>();
-    for (const b of seenBlocks.values()) {
+    for (const b of seenBlocks) {
       const center = { x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 };
       const dist = Math.hypot(center.x - pose.eye.x, center.y - pose.eye.y, center.z - pose.eye.z);
       const existing = groups.get(b.name);
@@ -633,7 +736,7 @@ export class PerceptionService {
       };
     });
 
-    const entities = [...seenEntities.values()]
+    const entities = seenEntities
       .map((record) => {
         const rel = relativeTo(feet, yaw, record);
         return {
@@ -661,10 +764,12 @@ export class PerceptionService {
       else parts.push(`${e.name}${e.player_name ? `(${e.player_name})` : ''} ${e.distance}m ${e.direction}, in view`);
     }
     const summary = parts.length > 0 ? parts.join('; ') : 'nothing notable in view';
-    return {
+    const footing = this.footing();
+    const result: Record<string, unknown> = {
       ok: true,
       profile: this.mode,
       summary,
+      ...(footing ? { footing } : {}),
       blocks,
       entities,
       view: {
@@ -672,13 +777,95 @@ export class PerceptionService {
         block_view_distance: this.config.perception.block_view_distance,
         entity_view_distance: this.config.perception.entity_view_distance,
         visible_block_types: sortedGroups.length,
-        observed_blocks_in_view: this.visibleBlocks.length,
-        truncated: this.floodTruncated,
-        sample_cells: this.floodVisited,
+        observed_blocks_in_view: seenBlocks.length,
+        truncated,
+        sample_cells: visited,
         full_turn: true,
         directions_checked: stepCount,
       },
     };
+    const signature = JSON.stringify({
+      blocks: seenBlocks.map((b) => `${b.x},${b.y},${b.z}:${b.name}`).sort(),
+      entities: seenEntities.map((e) => e.handle).sort(),
+    });
+    return { result, signature };
+  }
+
+  // ---------- Scene queries ----------
+
+  async lookAround(options: { restore_view?: boolean } = {}, ctx?: JobContext | null): Promise<Record<string, unknown>> {
+    this.refresh(false);
+    const bot = this.getBot();
+    const pose = this.pose();
+    if (!bot || !pose || !this.isConnected()) return { ok: false, reason: 'not_connected' };
+    const dimension = this.dimension();
+    this.syncBlockCacheDimension(dimension);
+    const feetStart = bot.entity.position;
+    const cacheKey = `${dimension}:${Math.round(feetStart.x * 4)}:${Math.round(feetStart.y * 4)}:${Math.round(feetStart.z * 4)}`;
+    const restoreView = options.restore_view === true;
+    if (this.lastSweep && this.lastSweep.key === cacheKey) {
+      const sweep = this.lastSweep;
+      const built = this.buildLookAroundResult(sweep.blocks, sweep.entities, bot, pose, sweep.stepCount, sweep.truncated, sweep.visited);
+      const repeat = this.repeatNote('lookAround', built.signature);
+      return { ...built.result, no_change: true, cached: true, restore_view: restoreView, ...repeat };
+    }
+    const baseYaw = pose.yaw;
+    const basePitch = pose.pitch;
+    const sweepPitch = 0.2;
+    // Turn in steps no wider than the horizontal FOV so every direction is seen.
+    const stepCount = Math.max(4, Math.min(12, Math.ceil(360 / Math.max(45, this.visCfg.horizontalFovDeg * 0.9))));
+    const seenBlocks = new Map<string, ObservedBlockInput>();
+    const seenEntities = new Map<string, ObservedEntity>();
+    const collectView = (): void => {
+      for (const b of this.visibleBlocks) {
+        if (b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air') continue;
+        seenBlocks.set(`${b.x},${b.y},${b.z}`, { x: b.x, y: b.y, z: b.z, name: b.name });
+      }
+      const now = Date.now();
+      for (const record of this.observed.listEntities(dimension, { inViewOnly: true, limit: 40, now })) {
+        seenEntities.set(record.handle, record);
+      }
+    };
+    // One reaction pause for the whole sweep; steps turn continuously.
+    await this.humanizer.pause('reaction', ctx);
+    this.refresh(true, false);
+    collectView();
+    for (let i = 1; i < stepCount; i += 1) {
+      throwIfInterrupted(ctx);
+      const targetYaw = baseYaw + (i * Math.PI * 2) / stepCount;
+      await this.humanizer.smoothLook(bot, targetYaw, sweepPitch, ctx, { react: false });
+      this.refresh(true, false);
+      collectView();
+    }
+    if (restoreView) {
+      throwIfInterrupted(ctx);
+      await this.humanizer.smoothLook(bot, baseYaw, basePitch, ctx, { react: false });
+      this.refresh(true, false);
+      collectView();
+    }
+    throwIfInterrupted(ctx);
+    const blocksSeen = [...seenBlocks.values()];
+    const entitiesSeen = [...seenEntities.values()];
+    // Coalesce the whole sweep into one SQLite transaction.
+    this.observed.upsertBlocks(dimension, blocksSeen, Date.now());
+    const outPose = this.pose() ?? pose;
+    const built = this.buildLookAroundResult(blocksSeen, entitiesSeen, bot, outPose, stepCount, this.floodTruncated, this.floodVisited);
+    const repeat = this.repeatNote('lookAround', built.signature);
+    const result = {
+      ...built.result,
+      restore_view: restoreView,
+      ...(repeat.unchanged ? repeat : {}),
+    };
+    this.lastSweep = {
+      key: cacheKey,
+      blocks: blocksSeen,
+      entities: entitiesSeen,
+      stepCount,
+      truncated: this.floodTruncated,
+      visited: this.floodVisited,
+      signature: built.signature,
+    };
+    return result;
   }
 
   blockNamePredicate(query: string): (name: string) => boolean {
@@ -721,7 +908,7 @@ export class PerceptionService {
     };
   }
 
-  scan(name: string, radius?: number): Record<string, unknown> {
+  scan(name: string, radius?: number, limit = 5): Record<string, unknown> {
     const bot = this.getBot();
     const pose = this.pose();
     if (!bot || !pose || !this.isConnected()) return { ok: false, reason: 'not_connected' };
@@ -732,17 +919,22 @@ export class PerceptionService {
     if (r > this.config.limits.max_scan_radius) {
       return { ok: false, reason: 'radius_too_large', max_radius: this.config.limits.max_scan_radius };
     }
+    const maxResults = Math.max(1, Math.min(80, Number.isFinite(limit) ? Math.floor(limit) : 5));
     const feet = bot.entity.position;
-    const found = this.observed.findBlocks(this.dimension(), feet, r, this.blockNamePredicate(query), 80);
+    const found = this.observed.findBlocks(this.dimension(), feet, r, this.blockNamePredicate(query), maxResults);
     const results = found.map((entry) => this.observedBlockOutput(entry, feet, pose.yaw));
+    const signature = JSON.stringify(found.map((entry) => [entry.x, entry.y, entry.z, entry.name]));
+    const repeat = this.repeatNote(`scan:${this.dimension()}:${query}:${r}:${maxResults}`, signature);
     return {
       ok: true,
       source: 'observed_map',
       query,
       radius: r,
+      limit: maxResults,
       count: results.length,
-      ...(results.length >= 80 ? { truncated: true } : {}),
+      ...(results.length >= maxResults ? { truncated: true } : {}),
       results,
+      ...repeat,
       ...(results.length === 0 ? { note: 'Nothing matching is in the observed map. Look in that direction first; raw chunks are never searched.' } : {}),
     };
   }
@@ -898,7 +1090,7 @@ export class PerceptionService {
     };
   }
 
-  async recall(query: string): Promise<Record<string, unknown>> {
+  async recall(query: string, limit = 5): Promise<Record<string, unknown>> {
     const q = query.trim().toLowerCase();
     if (!q) return { ok: false, reason: 'empty_query' };
     const pose = this.pose();
@@ -907,10 +1099,11 @@ export class PerceptionService {
     const yaw = pose?.yaw ?? 0;
     const now = Date.now();
     const connected = Boolean(bot && pose && this.isConnected());
+    const maxResults = Math.max(1, Math.min(20, Number.isFinite(limit) ? Math.floor(limit) : 5));
 
     let blocks: Array<Record<string, unknown>> = [];
     if (connected && bot) {
-      const found = this.observed.findBlocks(this.dimension(), feet, this.config.limits.max_scan_radius, this.blockNamePredicate(q), 20, now);
+      const found = this.observed.findBlocks(this.dimension(), feet, this.config.limits.max_scan_radius, this.blockNamePredicate(q), maxResults, now);
       blocks = found.map((entry) => this.observedBlockOutput(entry, feet, yaw));
     }
 
@@ -962,16 +1155,26 @@ export class PerceptionService {
     if (containers.length > 0) parts.push(`${containers.length} container(s)`);
     if (notes.length > 0) parts.push(`${notes.length} note(s)`);
     if (matchingGoals.length > 0) parts.push(`${matchingGoals.length} goal(s)`);
+    const signature = JSON.stringify({
+      blocks: blocks.map((b) => [b.handle, b.name, b.distance, b.direction, b.up]),
+      waypoints: waypoints.map((w) => w.name),
+      containers: containers.map((c) => c.key),
+      notes: notes.map((n) => n.id),
+      goals: matchingGoals.map((g) => g.id),
+    });
+    const repeat = this.repeatNote(`recall:${q}:${maxResults}`, signature);
     return {
       ok: true,
       source: 'observed_map_and_memory',
       query,
+      limit: maxResults,
       blocks,
       waypoints,
       containers,
       notes,
       goals: matchingGoals,
       text: parts.length > 0 ? parts.join('; ') : 'no memory matches',
+      ...repeat,
     };
   }
 
@@ -1065,7 +1268,7 @@ export class PerceptionService {
     const inLava = feetBlock?.name === 'lava' || headBlock?.name === 'lava' || Boolean((bot.entity as BotEntity & { isInLava?: boolean }).isInLava);
     const oxygen = Number(bot.oxygenLevel ?? 300);
     const drowning = Boolean((bot.entity as BotEntity & { isInWater?: boolean }).isInWater) && oxygen <= 0;
-    const raw = this.rawStatus();
+    const look = fromBotAngles(bot.entity.yaw ?? 0, bot.entity.pitch ?? 0);
     return {
       connected: true,
       health: Number(bot.health ?? 20),
@@ -1077,7 +1280,7 @@ export class PerceptionService {
       drowning,
       oxygen,
       position: { x: pos.x, y: pos.y, z: pos.z },
-      yaw: raw?.yaw ?? 0,
+      yaw: look.yaw,
     };
   }
 

@@ -312,26 +312,29 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   add({
     name: 'status',
     title: 'Player status',
-    description: 'Always-available textual status: health, hunger, position/facing (profile-dependent), time, weather, held item, hotbar, armor, light, biome.',
+    description: 'Always-available textual status: health, hunger, position/facing (profile-dependent), time, weather, held item, hotbar, armor, light, biome, and local footing cues (flat, step up, drop, wall, water, lava in 8 directions).',
     schema: {},
     handler: async () => runtime.api.invoke('status', {}),
   });
   add({
     name: 'look_around',
     title: 'Look around',
-    description: 'Compact egocentric summary of a full 360-degree look sweep: nearby blocks (count, nearest distance/direction) and entities with opaque handles. Turns through a full circle, refreshes the observed map in every direction, then returns to the original view.',
-    schema: {},
-    handler: async () => runtime.api.invoke('lookAround', {}),
+    description: 'Compact egocentric summary of a full 360-degree look sweep: nearby blocks (count, nearest distance/direction), entities with opaque handles, and footing cues. Turns through a full circle at a human pace in one reaction pause, refreshes the observed map in every direction, and ends facing the last sweep direction. Repeating it at the same spot returns the cached sweep with no_change=true and cached=true. Use restore_view=true to turn back to the starting view.',
+    schema: {
+      restore_view: z.boolean().optional().describe('Turn back to the starting view after the sweep (default false; ends facing the last direction)'),
+    },
+    handler: async (args) => runtime.api.invoke('lookAround', { ...(args.restore_view === true ? { restore_view: true } : {}) }),
   });
   add({
     name: 'scan',
     title: 'Scan observed map',
-    description: 'Find blocks matching a name in the OBSERVED map within radius (never raw chunks). Look in a direction first to observe it. Returns opaque block handles.',
+    description: 'Find blocks matching a name in the OBSERVED map within radius (never raw chunks). Look in a direction first to observe it. Returns up to 5 opaque block handles by default (set limit for more); truncated=true means more may exist.',
     schema: {
       name: z.string().describe('Block name or shorthand such as oak_log, iron_ore, log, ore, chest'),
       radius: z.number().optional().describe('Search radius in blocks (max from config limits.max_scan_radius)'),
+      limit: z.number().optional().describe('Maximum results to return (default 5, max 80)'),
     },
-    handler: async (args) => runtime.api.invoke('scan', { name: String(args.name ?? ''), ...(args.radius !== undefined ? { radius: args.radius } : {}) }),
+    handler: async (args) => runtime.api.invoke('scan', { name: String(args.name ?? ''), ...(args.radius !== undefined ? { radius: args.radius } : {}), ...(args.limit !== undefined ? { limit: args.limit } : {}) }),
   });
   add({
     name: 'inspect',
@@ -345,11 +348,12 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   add({
     name: 'recall',
     title: 'Recall from memory',
-    description: 'Search the observed map plus per-server memory (waypoints, containers, notes, goals). Observed-map blocks are limited to what the bot has actually seen.',
+    description: 'Search the observed map plus per-server memory (waypoints, containers, notes, goals). Observed-map blocks are limited to what the bot has actually seen. Returns up to 5 observed blocks by default (set limit for more).',
     schema: {
       query: z.string(),
+      limit: z.number().optional().describe('Maximum observed blocks to return (default 5, max 20)'),
     },
-    handler: async (args) => runtime.api.invoke('recall', { query: String(args.query ?? '') }),
+    handler: async (args) => runtime.api.invoke('recall', { query: String(args.query ?? ''), ...(args.limit !== undefined ? { limit: args.limit } : {}) }),
   });
   add({
     name: 'inventory',
@@ -446,13 +450,13 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   const actionDef = (name: string, method: string, title: string, description: string, schema: Record<string, z.ZodType>): void => {
     add({ name, title, description, schema, handler: async (args) => runtime.api.invoke(method, args) });
   };
-  actionDef('move', 'move', 'Move controls', 'Hold movement controls for a short duration (human-paced). Args: forward/strafe (-1..1), jump, sprint, sneak, duration_ms (50..10000). Returns {ok, reason, state_delta}.', {
+  actionDef('move', 'move', 'Move controls', 'Hold movement controls for a short duration (human-paced). Args: forward/strafe (-1..1), jump, sprint, sneak, duration_ms (50..10000). Walking into a one-block step auto-jumps (auto_jumped=true) when jump is not set. Reports blocked=true, blocked_by, step_up and suggest when it does not travel as far as expected. Returns {ok, reason, state_delta, here}.', {
     forward: z.number().optional(), strafe: z.number().optional(), jump: z.boolean().optional(), sprint: z.boolean().optional(), sneak: z.boolean().optional(), duration_ms: z.number().optional(),
   });
   actionDef('look', 'look', 'Look at target or angles', 'Smoothly turn toward a target (block/entity handle or {x,y,z}) or to yaw_deg/pitch_deg (Minecraft angles: yaw 0 faces south, yaw 90 faces west, pitch positive looks down). Limited angular speed and reaction delay apply. Returns state_delta.', {
     target: z.any().optional(), yaw_deg: z.number().optional(), pitch_deg: z.number().optional(),
   });
-  actionDef('dig', 'dig', 'Dig a block', 'Dig a block within reach and line of sight. Turns toward the block, mines the visible face, equips the best available tool, and picks up nearby drops by default (pass collect=false to skip). Server enforces dig time. Returns {ok, reason, state_delta}.', {
+  actionDef('dig', 'dig', 'Dig a block', 'Dig a block within reach and line of sight. If the block is out of reach, walks closer first (goto range 1) and retries; the result includes approach and walked_closer. Turns toward the block, mines the visible face, equips the best available tool, and picks up nearby drops by default (pass collect=false to skip). Server enforces dig time. Returns {ok, reason, state_delta, here}.', {
     target: z.any().describe('Block handle (blk_*) or {x,y,z}'),
     collect: z.boolean().optional().describe('Pick up nearby drops after digging (default true)'),
   });
@@ -487,7 +491,7 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('container_put', 'putToContainer', 'Put items into container', 'Shift-click items from the inventory into the open container (whole stacks). Opens target first when no window is open. Args: target?, item (name), count? (stop after at least this many items).', {
     target: z.any().optional(), item: z.string(), count: z.number().optional(),
   });
-  actionDef('goto', 'goto', 'Walk to target', 'Pathfinder built-in tuned to avoid lava and big drops. Opens doors by default (open_doors=false to disable). Target must be a block/entity handle, a waypoint name, or a position that is in the observed map or can be seen after turning toward it. Follows moving entities and turns toward the target before walking and on arrival. Returns {ok, reason, state_delta}.', {
+  actionDef('goto', 'goto', 'Walk to target', 'Pathfinder built-in tuned to avoid lava and big drops. Opens doors by default (open_doors=false to disable). Target must be a block/entity handle, a waypoint name, or a position that is in the observed map or can be seen after turning toward it. Follows moving entities and turns toward the target before walking and on arrival. For blocks, reached=true means within range; in_dig_reach=true means the block can be dug from here even if reached=false (within_requested_range says which). Allows a couple of stuck re-plans before failing. Returns {ok, reason, state_delta, here}.', {
     target: z.any(), range: z.number().optional(), open_doors: z.boolean().optional(),
   });
   actionDef('collect_drops', 'collectDrops', 'Collect nearby drops', 'Walk to and pick up visible dropped items within radius. Skips drops it cannot reach and stops early when the inventory is full.', {

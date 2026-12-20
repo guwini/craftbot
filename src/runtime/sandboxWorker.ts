@@ -97,10 +97,10 @@ function makeSkillBootstrap(): string {
 
   const api = Object.create(null);
   api.status = () => rpc('status', {});
-  api.lookAround = () => rpc('lookAround', {});
-  api.scan = (name, radius) => rpc('scan', { name: String(name ?? ''), ...(radius !== undefined ? { radius } : {}) });
+  api.lookAround = (options) => rpc('lookAround', asArgs(options));
+  api.scan = (name, radius, limit) => rpc('scan', { name: String(name ?? ''), ...(radius !== undefined ? { radius } : {}), ...(limit !== undefined ? { limit } : {}) });
   api.inspect = (target) => rpc('inspect', { target });
-  api.recall = (query) => rpc('recall', { query: String(query ?? '') });
+  api.recall = (query, limit) => rpc('recall', { query: String(query ?? ''), ...(limit !== undefined ? { limit } : {}) });
   api.inventory = () => rpc('inventory', {});
   api.move = (options) => rpc('move', asArgs(options));
   api.look = (options) => rpc('look', asArgs(options));
@@ -193,10 +193,10 @@ function makeTestBootstrap(): string {
   const asArgs = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
   const api = Object.create(null);
   api.status = () => Promise.resolve(syncCall('status', {}));
-  api.lookAround = () => Promise.resolve(syncCall('lookAround', {}));
-  api.scan = (name, radius) => Promise.resolve(syncCall('scan', { name: String(name ?? ''), ...(radius !== undefined ? { radius } : {}) }));
+  api.lookAround = (options) => Promise.resolve(syncCall('lookAround', asArgs(options)));
+  api.scan = (name, radius, limit) => Promise.resolve(syncCall('scan', { name: String(name ?? ''), ...(radius !== undefined ? { radius } : {}), ...(limit !== undefined ? { limit } : {}) }));
   api.inspect = (target) => Promise.resolve(syncCall('inspect', { target }));
-  api.recall = (query) => Promise.resolve(syncCall('recall', { query: String(query ?? '') }));
+  api.recall = (query, limit) => Promise.resolve(syncCall('recall', { query: String(query ?? ''), ...(limit !== undefined ? { limit } : {}) }));
   api.inventory = () => Promise.resolve(syncCall('inventory', {}));
   api.move = (options) => Promise.resolve(syncCall('move', asArgs(options)));
   api.look = (options) => Promise.resolve(syncCall('look', asArgs(options)));

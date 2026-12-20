@@ -45,7 +45,7 @@ export class Humanizer {
    * Minecraft convention (radians): yaw 0 faces south (+Z), pitch positive
    * looks down. They are converted to Mineflayer's convention for bot.look.
    */
-  async smoothLook(bot: Bot, targetYaw: number, targetPitch: number, ctx?: JobContext | null): Promise<void> {
+  async smoothLook(bot: Bot, targetYaw: number, targetPitch: number, ctx?: JobContext | null, options: { react?: boolean } = {}): Promise<void> {
     throwIfInterrupted(ctx);
     const desiredYaw = normalizeYaw(targetYaw);
     const clampedPitch = Math.max(-Math.PI * 0.497, Math.min(Math.PI * 0.497, targetPitch));
@@ -55,7 +55,7 @@ export class Humanizer {
       await this.settleLook(bot, target.yaw, target.pitch, ctx);
       return;
     }
-    await this.pause('reaction', ctx);
+    if (options.react !== false) await this.pause('reaction', ctx);
     const deltaYawDeg = normalizeAngleDeg(((desiredYaw - start.yaw) * 180) / Math.PI);
     const deltaPitchDeg = ((clampedPitch - start.pitch) * 180) / Math.PI;
     const yawMs = (Math.abs(deltaYawDeg) / this.config.max_yaw_speed_deg_per_sec) * 1000;

@@ -7,11 +7,12 @@ import { Vec3 } from 'vec3';
 import type { AppConfig } from '../config.js';
 import { logger } from '../logger.js';
 import type { PerceptionService } from '../perception/service.js';
-import type { RawStatus } from '../perception/profile.js';
+import { lookLabel, type RawStatus } from '../perception/profile.js';
 import type { EventBus } from '../runtime/events.js';
 import { delay, raceAbort, throwIfInterrupted, withTimeout, type JobContext } from '../runtime/context.js';
 import { errorMessage, Interrupt } from '../util/errors.js';
 import {
+  compassFromYaw,
   directionFromYawPitch,
   distance,
   fromBotAngles,
@@ -143,7 +144,7 @@ const FAILURE_SUGGESTIONS: Record<string, string> = {
   invalid_target: 'Pass an opaque handle (blk_* or mob_*) or a {x,y,z} position.',
   unknown_target: 'Use a handle from look_around, scan, or recall.',
   unknown_item: 'Check the item name with inventory().',
-  out_of_reach: 'Walk closer with goto or move, then retry.',
+  out_of_reach: 'Walk closer with goto or move, then retry. For a block above you, get to a higher place beside it; jumping in place does not help.',
   not_visible: 'Get a clear line of sight to the target first.',
   target_not_visible: 'Look around or move closer to see the target again.',
   block_not_loaded: 'Look toward the area so the block loads, then retry.',
@@ -160,7 +161,7 @@ const FAILURE_SUGGESTIONS: Record<string, string> = {
   place_timeout: 'Retry once; if it fails again, choose a different spot.',
   dig_timeout: 'Check the tool and try again; some blocks need the right tool.',
   goal_not_observed: 'Look toward the place first, or use an observed handle or saved waypoint.',
-  no_path: 'Try a closer visible target, or walk to a nearby point first.',
+  no_path: 'Try a closer visible spot or waypoint. For a one-block step, use move with jump=true.',
   waypoint_not_found: 'List saved waypoints with memory_waypoints.',
   inventory_full: 'Store or drop items to free inventory slots.',
   container_empty: 'Pick a container that has items.',
@@ -337,10 +338,18 @@ export class PlayerApi {
 
   private finish(before: Snapshot | null, ok: boolean, reason: string | null, extra: Record<string, unknown> = {}): ActionResult {
     const after = this.snapshot();
+    const here = after
+      ? {
+          facing: { compass: compassFromYaw(after.raw.yaw), look: lookLabel(after.raw.pitch) },
+          on_ground: after.raw.onGround,
+          ...(this.config.perception.mode !== 'strict' ? { position: roundVec(after.raw.position, 2) } : {}),
+        }
+      : null;
     return {
       ok,
       reason: ok ? null : (reason ?? 'action_failed'),
       ...extra,
+      ...(here ? { here } : {}),
       state_delta: this.computeDelta(before, after, this.config.perception.mode),
     };
   }
@@ -525,20 +534,20 @@ export class PlayerApi {
     return this.perception.status();
   }
 
-  lookAround(ctx?: JobContext | null): Promise<Record<string, unknown>> {
-    return this.perception.lookAround(ctx);
+  lookAround(args: Args = {}, ctx?: JobContext | null): Promise<Record<string, unknown>> {
+    return this.perception.lookAround({ restore_view: args.restore_view === true }, ctx);
   }
 
-  scan(name: string, radius?: number): Record<string, unknown> {
-    return this.perception.scan(name, radius);
+  scan(name: string, radius?: number, limit?: number): Record<string, unknown> {
+    return this.perception.scan(name, radius, limit);
   }
 
   inspect(target: string | Vec3Like, ctx?: JobContext | null): Promise<Record<string, unknown>> {
     return this.perception.inspect(target, ctx);
   }
 
-  recall(query: string): Promise<Record<string, unknown>> {
-    return this.perception.recall(query);
+  recall(query: string, limit?: number): Promise<Record<string, unknown>> {
+    return this.perception.recall(query, limit);
   }
 
   inventory(): Record<string, unknown> {
@@ -575,13 +584,78 @@ export class PlayerApi {
       if (bot.isSleeping) await bot.wake();
       await this.humanizer.pause('reaction', ctx);
       for (const control of active) bot.setControlState(control, true);
+      const startPos = bot.entity.position.clone();
+      const startAt = Date.now();
+      let autoJumped = false;
+      let jumpUntil = 0;
+      let lastProgressAt = startAt;
+      let lastPos = startPos.clone();
+      let observedStepUp = false;
+      let stepBlock: string | null = null;
+      const moving = forward > 0.1 || forward < -0.1 || strafe > 0.1 || strafe < -0.1;
       try {
-        await delay(durationMs, ctx);
+        if (!jump && moving) {
+          // Walk in short slices while the controls are held. If the bot stops
+          // moving at a one-block step, press jump like a player holding space.
+          while (Date.now() - startAt < durationMs) {
+            throwIfInterrupted(ctx);
+            const remaining = durationMs - (Date.now() - startAt);
+            await delay(Math.min(100, Math.max(1, remaining)), ctx);
+            const now = Date.now();
+            if (jumpUntil > 0 && now >= jumpUntil) {
+              bot.setControlState('jump', false);
+              jumpUntil = 0;
+            }
+            const p = bot.entity.position;
+            const movedSince = Math.hypot(p.x - lastPos.x, p.y - lastPos.y, p.z - lastPos.z);
+            if (movedSince >= 0.1) {
+              lastPos = p.clone();
+              lastProgressAt = now;
+              continue;
+            }
+            if (jumpUntil === 0 && now - lastProgressAt >= 200) {
+              const step = this.perception.stepAhead(forward, strafe);
+              if (step.step_up) {
+                observedStepUp = true;
+                stepBlock = stepBlock ?? step.block;
+                bot.setControlState('jump', true);
+                jumpUntil = now + 350;
+                autoJumped = true;
+                lastProgressAt = now;
+                lastPos = p.clone();
+              } else if (step.block) {
+                stepBlock = stepBlock ?? step.block;
+              }
+            }
+          }
+        } else {
+          await delay(durationMs, ctx);
+        }
       } finally {
         for (const control of active) bot.setControlState(control, false);
+        if (autoJumped) bot.setControlState('jump', false);
       }
       await this.humanizer.pause('action', ctx);
-      return this.finish(before, true, null);
+      const endPos = bot.entity.position;
+      const moved = distance(startPos, endPos);
+      const speed = sneak ? 1.3 : sprint ? 5.6 : 4.3;
+      const expected = (durationMs / 1000) * speed;
+      const inWater = Boolean((bot.entity as BotEntity & { isInWater?: boolean }).isInWater);
+      const blocked = !inWater && durationMs >= 250 && moved < Math.max(0.25, expected * 0.35);
+      const extra: Record<string, unknown> = {};
+      if (autoJumped) {
+        extra.auto_jumped = true;
+        extra.note = 'Auto-jumped a one-block step while moving.';
+      }
+      if (blocked) {
+        extra.blocked = true;
+        if (observedStepUp) extra.step_up = true;
+        if (stepBlock) extra.blocked_by = stepBlock;
+        extra.suggest = observedStepUp
+          ? 'You hit a one-block step. Retry with jump=true (move forward with jump) or use goto.'
+          : 'You are blocked. Try a different direction or use goto.';
+      }
+      return this.finish(before, true, null, extra);
     } catch (error) {
       if (error instanceof Interrupt) throw error;
       return this.failure(before, 'move_failed', { detail: errorMessage(error) });
@@ -647,9 +721,48 @@ export class PlayerApi {
     const resolved = this.resolveBlockTarget(args.target);
     if (!resolved.ok) return this.failure(before, resolved.reason);
     const pos = resolved.pos;
+    const maxReach = this.config.limits.max_reach;
     const center = this.blockCenter(pos);
-    const dist = distance(this.eyePosition(bot), center);
-    if (dist > this.config.limits.max_reach + 0.01) return this.failure(before, 'out_of_reach', { distance: round1(dist), max: this.config.limits.max_reach });
+    let eye = this.eyePosition(bot);
+    let dist = distance(eye, center);
+    let approach: Record<string, unknown> | null = null;
+    if (dist > maxReach + 0.01) {
+      // Dig is a trusted built-in: walk into reach first, then apply the normal
+      // reach and line-of-sight checks from the new position.
+      const walk = await this.goto({ target: args.target, range: 1 }, ctx);
+      const above = center.y > eye.y;
+      approach = {
+        attempted: true,
+        ok: walk.ok === true,
+        reason: walk.reason ?? null,
+        ...(typeof walk.detail === 'string' ? { detail: walk.detail } : {}),
+      };
+      if (!walk.ok) {
+        return this.failure(before, 'out_of_reach', {
+          distance: round1(dist),
+          max: maxReach,
+          approach,
+          ...(above ? { above: true } : {}),
+          suggest: above
+            ? 'Could not walk into reach. Move to a higher place beside the block or build up to it first. If the gap is one block, walk into the step with jump=true.'
+            : 'Could not walk into reach. Try goto with a closer spot, then dig again.',
+        });
+      }
+      eye = this.eyePosition(bot);
+      dist = distance(eye, center);
+      if (dist > maxReach + 0.01) {
+        const aboveNow = center.y > eye.y;
+        return this.failure(before, 'out_of_reach', {
+          distance: round1(dist),
+          max: maxReach,
+          approach,
+          ...(aboveNow ? { above: true } : {}),
+          suggest: aboveNow
+            ? 'Walked closer, but the block is still above you and out of reach. Move to a higher place beside it or build up to it first. Jumping in place will not help.'
+            : 'Walked closer, but the block is still out of reach. Use goto with a smaller range or move to a better spot.',
+        });
+      }
+    }
     const block = bot.blockAt(new Vec3(pos.x, pos.y, pos.z));
     if (!block) return this.failure(before, 'block_not_loaded');
     const data = this.mcData.blocksByName[block.name];
@@ -664,6 +777,7 @@ export class PlayerApi {
     if (!this.perception.hasLineOfSightToBlock(pos)) {
       return this.failure(before, 'not_visible', {
         ...this.withPosition({}, pos),
+        ...(approach ? { approach } : {}),
         note: 'Line of sight to the block is blocked by another block.',
       });
     }
@@ -752,6 +866,7 @@ export class PlayerApi {
         target: handle,
         face: face.name,
         collected,
+        ...(approach ? { approach, walked_closer: true } : {}),
         ...(collectReason ? { collect_note: `Could not collect the drop (${collectReason}).` } : {}),
         ...this.withPosition({}, pos),
       });
@@ -1553,8 +1668,50 @@ export class PlayerApi {
         });
       }
     }
+    // A block that is already within reach and sight needs no walking. This
+    // also covers blocks directly above or below the bot, where pathfinder
+    // goals around the block itself can be unreachable or misleading. Report
+    // reached only when the block is inside the requested range; otherwise say
+    // it is already in dig reach and let the caller dig from here.
+    if (resolved.kind === 'block') {
+      const center = this.blockCenter(resolved.destination);
+      const dist = distance(this.eyePosition(bot), center);
+      if (dist <= this.config.limits.max_reach + 0.01 && this.perception.hasLineOfSightToBlock(resolved.destination)) {
+        const remaining = distance(bot.entity.position, resolved.destination);
+        const withinRange = remaining <= range + 0.01;
+        try {
+          if (withinRange && dist > 0.75) await this.lookAtPoint(bot, center, ctx);
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+        }
+        return this.finish(before, true, null, {
+          target: resolved.label,
+          reached: withinRange,
+          already_in_reach: true,
+          in_dig_reach: true,
+          within_requested_range: withinRange,
+          remaining_blocks: round1(remaining),
+          ...(withinRange
+            ? {}
+            : { note: `The block is already within dig reach and line of sight. You can dig it from here; no walk is needed. It is not within the requested range of ${range}.` }),
+          open_doors: openDoors,
+        });
+      }
+    }
     const pf = (bot as Bot & { pathfinder?: { setMovements(m: MovementsInstance): void; goto(goal: unknown): Promise<void>; setGoal(goal: unknown): void; stop(): void; thinkTimeout: number; tickTimeout: number } }).pathfinder;
     if (!pf) return this.failure(before, 'pathfinder_unavailable');
+    const targetAbove = resolved.kind === 'block' && this.blockCenter(resolved.destination).y > this.eyePosition(bot).y;
+    const stopPathfinder = (): void => {
+      try {
+        pf.setGoal(null);
+        pf.stop();
+        bot.clearControlStates();
+      } catch {
+        // no-op
+      }
+    };
+    let stuckResets = 0;
+    let lastStuckPos: Vec3 | null = null;
     try {
       const movements = this.configureMovements(bot, openDoors);
       pf.setMovements(movements);
@@ -1565,34 +1722,65 @@ export class PlayerApi {
       const goal = followEntity
         ? new goals.GoalFollow(followEntity as never, Math.max(0.8, range))
         : new goals.GoalNear(Math.floor(resolved.destination.x), Math.floor(resolved.destination.y), Math.floor(resolved.destination.z), range);
-      let aborted = false;
-      const onAbort = (): void => {
-        aborted = true;
-        try {
-          pf.setGoal(null);
-          pf.stop();
-          bot.clearControlStates();
-        } catch {
-          // no-op
+      const timeoutMs = Math.min(30000, Math.max(10000, Math.round(distance(bot.entity.position, resolved.destination) * 1200 + 5000)));
+      const onAbort = (): void => stopPathfinder();
+      const onPathReset = (reason: unknown): void => {
+        // Pathfinder resets a stuck path and re-plans on the next tick. Allow a
+        // few re-plans at the same spot (for example a hill step the bot needs
+        // to jump); stop only after repeated stuck resets without progress.
+        if (reason !== 'stuck') return;
+        const p = bot.entity.position;
+        if (!lastStuckPos || distance(p, lastStuckPos) > 1.0) {
+          lastStuckPos = p.clone();
+          stuckResets = 1;
+          return;
         }
+        stuckResets += 1;
+        if (stuckResets > 2) stopPathfinder();
       };
       if (ctx) ctx.signal.addEventListener('abort', onAbort, { once: true });
+      bot.on('path_reset' as never, onPathReset as never);
       try {
-        await raceAbort(pf.goto(goal as never), ctx);
+        await raceAbort(withTimeout(pf.goto(goal as never), timeoutMs, 'goto_timeout'), ctx);
       } finally {
         if (ctx) ctx.signal.removeEventListener('abort', onAbort);
-        if (!aborted) {
-          try {
-            bot.clearControlStates();
-          } catch {
-            // no-op
-          }
-        }
+        bot.removeListener('path_reset' as never, onPathReset as never);
       }
       const now = bot.entity.position;
       const liveEntity = resolved.entityHandle ? this.perception.resolveEntitySnapshot(resolved.entityHandle, false) : null;
       const goalPos: Vec3Like = liveEntity ? liveEntity.entity.position : resolved.destination;
       const remaining = distance(now, goalPos);
+      // pathfinder resolves goto() without moving when no path exists and the
+      // start node is already the closest node. Verify arrival so an
+      // unreachable goal fails cleanly instead of looking like success.
+      const floored = now.floored();
+      const reachedGoal = (p: Vec3): boolean => (goal as unknown as { isEnd(node: unknown): boolean }).isEnd(p);
+      const arrived = followEntity
+        ? remaining <= range + 2.0
+        : reachedGoal(floored) || reachedGoal(floored.offset(0, 1, 0));
+      if (!arrived) {
+        stopPathfinder();
+        const inDigReach = resolved.kind === 'block'
+          && distance(this.eyePosition(bot), this.blockCenter(resolved.destination)) <= this.config.limits.max_reach + 0.01
+          && this.perception.hasLineOfSightToBlock(resolved.destination);
+        return this.failure(before, 'no_path', {
+          target: resolved.label,
+          remaining_blocks: round1(remaining),
+          ...(targetAbove ? { above: true } : {}),
+          ...(inDigReach ? { in_dig_reach: true } : {}),
+          ...(stuckResets > 0 ? { stuck_resets: stuckResets } : {}),
+          note: inDigReach
+            ? 'The block is already within dig reach and line of sight. You can dig it from here; no walk is needed.'
+            : targetAbove
+              ? 'The block is above you and no walkable position is within reach. Move to a higher place beside it or build up to it first. If the gap is one block, walk into the step with jump=true.'
+              : 'No reachable position was found near the goal. Try a closer visible spot, another observed handle, or a waypoint.',
+        });
+      }
+      try {
+        bot.clearControlStates();
+      } catch {
+        // no-op
+      }
       const lookPoint: Vec3Like = liveEntity
         ? {
             x: liveEntity.entity.position.x,
@@ -1612,20 +1800,31 @@ export class PlayerApi {
         open_doors: openDoors,
       });
     } catch (error) {
+      stopPathfinder();
       if (error instanceof Interrupt) throw error;
       const msg = errorMessage(error);
-      if (/no path|noPath|timeout|timed out|stuck|goal was changed/i.test(msg)) {
+      if (/no path|noPath|timeout|timed out|stuck|stopped|goal was changed/i.test(msg)) {
         const here = bot.entity.position;
         const remaining = distance(here, resolved.destination);
+        const inDigReach = resolved.kind === 'block'
+          && distance(this.eyePosition(bot), this.blockCenter(resolved.destination)) <= this.config.limits.max_reach + 0.01
+          && this.perception.hasLineOfSightToBlock(resolved.destination);
         return this.failure(before, 'no_path', {
           detail: msg,
           target: resolved.label,
           remaining_blocks: round1(remaining),
           search_radius: 48,
           open_doors: openDoors,
+          ...(targetAbove ? { above: true } : {}),
+          ...(inDigReach ? { in_dig_reach: true } : {}),
+          ...(stuckResets > 0 ? { stuck_resets: stuckResets } : {}),
           note: resolved.entityHandle
             ? 'The target may have moved out of reach or behind an obstacle.'
-            : 'No route was found from here to the goal. Try a closer visible spot, another observed handle, or a waypoint.',
+            : inDigReach
+              ? 'The block is already within dig reach and line of sight. You can dig it from here; no walk is needed.'
+              : targetAbove
+                ? 'The block is above you and no walkable position is within reach. Move to a higher place beside it or build up to it first. If the gap is one block, walk into the step with jump=true.'
+                : 'No route was found from here to the goal. Try a closer visible spot, another observed handle, or a waypoint.',
           ...(this.config.perception.mode !== 'strict'
             ? { position: roundVec(here, 1), bot_position: roundVec(here, 1), goal_position: roundVec(resolved.destination, 1) }
             : {}),
@@ -2241,10 +2440,10 @@ export class PlayerApi {
       case 'smelt': return this.smelt(args, ctx);
       case 'sleep': return this.sleep(args, ctx);
       case 'status': return this.status();
-      case 'lookAround': return this.lookAround(ctx);
-      case 'scan': return this.scan(String(args.name ?? ''), asNumber(args.radius) ?? undefined);
+      case 'lookAround': return this.lookAround(args, ctx);
+      case 'scan': return this.scan(String(args.name ?? ''), asNumber(args.radius) ?? undefined, asNumber(args.limit) ?? undefined);
       case 'inspect': return this.inspect(args.target as string | Vec3Like, ctx);
-      case 'recall': return this.recall(String(args.query ?? ''));
+      case 'recall': return this.recall(String(args.query ?? ''), asNumber(args.limit) ?? undefined);
       case 'inventory': return this.inventory();
       case 'memory.getWaypoint': return this.memoryGetWaypoint(args);
       case 'memory.setWaypoint': return this.memorySetWaypoint(args);
