@@ -3,14 +3,19 @@ import type { IndexedData } from 'minecraft-data';
 import type { Bot } from 'mineflayer';
 import { Vec3 } from 'vec3';
 import type { AppConfig, PerceptionMode } from '../config.js';
+import { Humanizer } from '../actions/humanize.js';
+import { throwIfInterrupted, type JobContext } from '../runtime/context.js';
 import type { EventBus } from '../runtime/events.js';
 import { uniqueId } from '../util/ids.js';
 import {
+  distance,
+  fromBotAngles,
   isFiniteVec,
   relativeBearingDeg,
   relativeTo,
   round1,
   roundVec,
+  yawPitchTo,
   type RelativePosition,
   type Vec3Like,
 } from '../util/geometry.js';
@@ -68,6 +73,7 @@ export function isVisionTransparent(block: { name: string; boundingBox?: string;
 export class PerceptionService {
   private readonly mcData: IndexedData;
   private readonly visCfg: VisibilityConfig;
+  private readonly humanizer: Humanizer;
   private readonly rawToHandle = new Map<number, EntityHandleEntry>();
   private readonly blockHandles = new Map<string, BlockHandleEntry>();
   private readonly blockHandleByPos = new Map<string, string>();
@@ -90,6 +96,7 @@ export class PerceptionService {
   ) {
     this.mcData = minecraftData(config.server.version);
     this.visCfg = visibilityConfigFrom(config.perception);
+    this.humanizer = new Humanizer(config.humanize);
   }
 
   get mode(): PerceptionMode {
@@ -108,10 +115,11 @@ export class PerceptionService {
   pose(): ViewPose | null {
     const bot = this.getBot();
     if (!bot || !this.isConnected() || !bot.entity?.position) return null;
+    const look = fromBotAngles(bot.entity.yaw ?? 0, bot.entity.pitch ?? 0);
     return {
       eye: { x: bot.entity.position.x, y: bot.entity.position.y + 1.62, z: bot.entity.position.z },
-      yaw: bot.entity.yaw ?? 0,
-      pitch: bot.entity.pitch ?? 0,
+      yaw: look.yaw,
+      pitch: look.pitch,
     };
   }
 
@@ -198,6 +206,7 @@ export class PerceptionService {
     const inWater = Boolean((bot.entity as BotEntity & { isInWater?: boolean }).isInWater) || feetBlock?.name === 'water';
     const timeTicks = Number(bot.time?.timeOfDay ?? 0);
     const weather: RawStatus['weather'] = bot.isRaining ? (Number(bot.thunderState) > 0 ? 'thunder' : 'rain') : 'clear';
+    const look = fromBotAngles(bot.entity.yaw ?? 0, bot.entity.pitch ?? 0);
     return {
       connected: true,
       username: bot.username ?? this.config.server.username,
@@ -206,8 +215,8 @@ export class PerceptionService {
       food: Number(bot.food ?? 20),
       oxygen: Number(bot.oxygenLevel ?? 300),
       position: { x: pos.x, y: pos.y, z: pos.z },
-      yaw: bot.entity.yaw ?? 0,
-      pitch: bot.entity.pitch ?? 0,
+      yaw: look.yaw,
+      pitch: look.pitch,
       timeTicks,
       day: Number(bot.time?.day ?? 0),
       weather,
@@ -451,6 +460,33 @@ export class PerceptionService {
     return hasLineOfSightVoxel(pose.eye, center, this.opaqueOracle(this.getBot() as Bot));
   }
 
+  /**
+   * True when the eye can see the point without another block in the way.
+   * Ignores facing, so actions can turn toward a target before acting.
+   */
+  hasLineOfSightToPoint(point: Vec3Like): boolean {
+    const bot = this.getBot();
+    const pose = this.pose();
+    if (!bot || !pose) return false;
+    const dist = Math.hypot(point.x - pose.eye.x, point.y - pose.eye.y, point.z - pose.eye.z);
+    if (dist > this.visCfg.blockViewDistance + 1) return false;
+    return hasLineOfSightVoxel(pose.eye, point, this.opaqueOracle(bot));
+  }
+
+  /** True when the block center is in line of sight, regardless of current facing. */
+  hasLineOfSightToBlock(position: Vec3Like): boolean {
+    const center: Vec3Like = { x: Math.floor(position.x) + 0.5, y: Math.floor(position.y) + 0.5, z: Math.floor(position.z) + 0.5 };
+    return this.hasLineOfSightToPoint(center);
+  }
+
+  /** Smoothly turn the bot toward a world point (Minecraft angles via Humanizer). */
+  private async turnTowardPoint(bot: Bot, point: Vec3Like, ctx?: JobContext | null): Promise<void> {
+    const pose = this.pose();
+    if (!pose) return;
+    const angles = yawPitchTo(pose.eye, point);
+    await this.humanizer.smoothLook(bot, angles.yaw, angles.pitch, ctx);
+  }
+
   blockNameAt(position: Vec3Like): string | null {
     const bot = this.getBot();
     if (!bot) return null;
@@ -530,19 +566,47 @@ export class PerceptionService {
 
   // ---------- Scene queries ----------
 
-  lookAround(): Record<string, unknown> {
+  async lookAround(ctx?: JobContext | null): Promise<Record<string, unknown>> {
     this.refresh(false);
     const bot = this.getBot();
     const pose = this.pose();
     if (!bot || !pose || !this.isConnected()) return { ok: false, reason: 'not_connected' };
-    const now = Date.now();
-    const feet = bot.entity.position;
     const dimension = this.dimension();
-    const yaw = pose.yaw;
+    const baseYaw = pose.yaw;
+    const basePitch = pose.pitch;
+    const sweepPitch = 0.2;
+    // Turn in steps no wider than the horizontal FOV so every direction is seen.
+    const stepCount = Math.max(4, Math.min(12, Math.ceil(360 / Math.max(45, this.visCfg.horizontalFovDeg * 0.9))));
+    const seenBlocks = new Map<string, { x: number; y: number; z: number; name: string }>();
+    const seenEntities = new Map<string, ObservedEntity>();
+    const collectView = (): void => {
+      for (const b of this.visibleBlocks) {
+        if (b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air') continue;
+        seenBlocks.set(`${b.x},${b.y},${b.z}`, { x: b.x, y: b.y, z: b.z, name: b.name });
+      }
+      const now = Date.now();
+      for (const record of this.observed.listEntities(dimension, { inViewOnly: true, limit: 40, now })) {
+        seenEntities.set(record.handle, record);
+      }
+    };
+    this.refresh(true);
+    collectView();
+    for (let i = 1; i < stepCount; i += 1) {
+      throwIfInterrupted(ctx);
+      const targetYaw = baseYaw + (i * Math.PI * 2) / stepCount;
+      await this.humanizer.smoothLook(bot, targetYaw, sweepPitch, ctx);
+      this.refresh(true);
+      collectView();
+    }
+    throwIfInterrupted(ctx);
+    // Return to the original view so the bot's facing stays predictable.
+    await this.humanizer.smoothLook(bot, baseYaw, basePitch, ctx);
+    this.refresh(true);
 
+    const feet = bot.entity.position;
+    const yaw = baseYaw;
     const groups = new Map<string, { name: string; count: number; nearest: { pos: Vec3Like; distance: number } }>();
-    for (const b of this.visibleBlocks) {
-      if (b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air') continue;
+    for (const b of seenBlocks.values()) {
       const center = { x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 };
       const dist = Math.hypot(center.x - pose.eye.x, center.y - pose.eye.y, center.z - pose.eye.z);
       const existing = groups.get(b.name);
@@ -569,22 +633,24 @@ export class PerceptionService {
       };
     });
 
-    const entityRecords = this.observed.listEntities(dimension, { inViewOnly: true, limit: 20, now });
-    const entities = entityRecords.map((record) => {
-      const rel = relativeTo(feet, yaw, record);
-      return {
-        handle: record.handle,
-        name: record.name,
-        kind: record.kind,
-        ...(record.player_name ? { player_name: record.player_name } : {}),
-        distance: rel.distance,
-        direction: rel.direction,
-        ...(this.mode !== 'strict' ? { bearing_deg: rel.bearing_deg } : {}),
-        up: rel.up,
-        in_view: true,
-        ...(this.mode !== 'strict' ? { position: roundVec(record, 2) } : {}),
-      };
-    });
+    const entities = [...seenEntities.values()]
+      .map((record) => {
+        const rel = relativeTo(feet, yaw, record);
+        return {
+          handle: record.handle,
+          name: record.name,
+          kind: record.kind,
+          ...(record.player_name ? { player_name: record.player_name } : {}),
+          distance: rel.distance,
+          direction: rel.direction,
+          ...(this.mode !== 'strict' ? { bearing_deg: rel.bearing_deg } : {}),
+          up: rel.up,
+          in_view: true,
+          ...(this.mode !== 'strict' ? { position: roundVec(record, 2) } : {}),
+        };
+      })
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 20);
 
     const parts: string[] = [];
     for (const b of blocks.slice(0, 5)) {
@@ -609,6 +675,8 @@ export class PerceptionService {
         observed_blocks_in_view: this.visibleBlocks.length,
         truncated: this.floodTruncated,
         sample_cells: this.floodVisited,
+        full_turn: true,
+        directions_checked: stepCount,
       },
     };
   }
@@ -697,7 +765,8 @@ export class PerceptionService {
     };
   }
 
-  inspect(target: string | Vec3Like): Record<string, unknown> {
+  async inspect(target: string | Vec3Like, ctx?: JobContext | null): Promise<Record<string, unknown>> {
+    throwIfInterrupted(ctx);
     const bot = this.getBot();
     const pose = this.pose();
     if (!bot || !pose || !this.isConnected()) return { ok: false, reason: 'not_connected' };
@@ -707,25 +776,22 @@ export class PerceptionService {
     if (typeof target === 'string') {
       if (target.startsWith('mob_')) {
         const snapshot = this.resolveEntitySnapshot(target, true);
-        if (snapshot) {
-          this.observed.upsertEntity({
-            handle: snapshot.handle,
-            dimension: this.dimension(),
-            name: snapshot.record.name,
-            kind: snapshot.record.kind,
-            x: round1(snapshot.entity.position.x),
-            y: round1(snapshot.entity.position.y),
-            z: round1(snapshot.entity.position.z),
-            last_distance: snapshot.record.last_distance,
-            bearing: snapshot.record.bearing,
-            player_name: snapshot.record.player_name ?? null,
-            seen_at: Date.now(),
-          });
-          const live = this.observed.getEntity(target) ?? snapshot.record;
-          return { ok: true, found: true, target_type: 'entity', ...this.entityOutput(live, feet, yaw, true) };
-        }
+        if (snapshot) return this.entityInspectResult(snapshot, feet, yaw);
         const memoryRecord = this.observed.getEntity(target);
         if (!memoryRecord) return { ok: false, reason: 'unknown_target', target };
+        const point = { x: memoryRecord.x, y: memoryRecord.y + 0.9, z: memoryRecord.z };
+        if (distance(pose.eye, point) <= this.visCfg.entityViewDistance + 1) {
+          await this.turnTowardPoint(bot, point, ctx);
+          this.refresh(true);
+          const visible = this.resolveEntitySnapshot(target, true);
+          if (visible) {
+            const freshPose = this.pose();
+            return this.entityInspectResult(visible, bot.entity.position, freshPose?.yaw ?? yaw, {
+              auto_turned: true,
+              note: 'Turned toward the last sighting and refreshed the view.',
+            });
+          }
+        }
         return {
           ok: true,
           found: true,
@@ -737,13 +803,49 @@ export class PerceptionService {
       if (target.startsWith('blk_')) {
         const resolved = this.resolveBlockHandle(target);
         if (!resolved) return { ok: false, reason: 'unknown_target', target };
-        return this.inspectBlock(resolved.position, target);
+        return this.inspectBlockWithLook(bot, resolved.position, target, ctx);
       }
       return { ok: false, reason: 'unknown_target', target };
     }
 
     if (!isFiniteVec(target)) return { ok: false, reason: 'invalid_target' };
-    return this.inspectBlock(target);
+    return this.inspectBlockWithLook(bot, target, undefined, ctx);
+  }
+
+  private entityInspectResult(snapshot: EntitySnapshot, feet: Vec3Like, yaw: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    this.observed.upsertEntity({
+      handle: snapshot.handle,
+      dimension: this.dimension(),
+      name: snapshot.record.name,
+      kind: snapshot.record.kind,
+      x: round1(snapshot.entity.position.x),
+      y: round1(snapshot.entity.position.y),
+      z: round1(snapshot.entity.position.z),
+      last_distance: snapshot.record.last_distance,
+      bearing: snapshot.record.bearing,
+      player_name: snapshot.record.player_name ?? null,
+      seen_at: Date.now(),
+    });
+    const live = this.observed.getEntity(snapshot.handle) ?? snapshot.record;
+    return { ok: true, found: true, target_type: 'entity', ...this.entityOutput(live, feet, yaw, true), ...extra };
+  }
+
+  private async inspectBlockWithLook(bot: Bot, rawPos: Vec3Like, knownHandle: string | undefined, ctx?: JobContext | null): Promise<Record<string, unknown>> {
+    const first = this.inspectBlock(rawPos, knownHandle);
+    if (first.ok === true && first.in_view === true) return first;
+    const pos = { x: Math.floor(rawPos.x), y: Math.floor(rawPos.y), z: Math.floor(rawPos.z) };
+    const center = { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 };
+    const pose = this.pose();
+    if (!pose) return first;
+    if (distance(pose.eye, center) > this.visCfg.blockViewDistance + 1) return first;
+    await this.turnTowardPoint(bot, center, ctx);
+    this.refresh(true);
+    const again = this.inspectBlock(pos, knownHandle);
+    if (again.ok === true) return { ...again, auto_turned: true };
+    return {
+      ...again,
+      note: 'Turned toward that position, but no block was seen there. It may be out of range, occluded, or air.',
+    };
   }
 
   private inspectBlock(rawPos: Vec3Like, knownHandle?: string): Record<string, unknown> {
@@ -913,8 +1015,9 @@ export class PerceptionService {
 
   handleSound(soundName: string, source: Vec3Like, volume: number): void {
     const bot = this.getBot();
-    if (!bot || !this.isConnected() || !bot.entity?.position) return;
-    const interpreted = interpretSound(soundName, source, { position: bot.entity.position, yaw: bot.entity.yaw ?? 0 }, volume);
+    const pose = this.pose();
+    if (!bot || !this.isConnected() || !bot.entity?.position || !pose) return;
+    const interpreted = interpretSound(soundName, source, { position: bot.entity.position, yaw: pose.yaw }, volume);
     if (!interpreted) return;
     this.events.emit('sound', this.mode === 'strict'
       ? {

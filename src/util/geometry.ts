@@ -97,6 +97,21 @@ export function yawPitchTo(from: Vec3Like, to: Vec3Like): { yaw: number; pitch: 
   };
 }
 
+/**
+ * Mineflayer stores bot.entity.yaw/pitch differently from Minecraft's own
+ * angles: yaw 0 faces north (-Z) and pitch is positive up. The helpers here,
+ * visibility and the status profile use Minecraft angles: yaw 0 faces south
+ * (+Z) and pitch is positive down. Convert only at the Mineflayer boundary.
+ * The formula is the same in both directions.
+ */
+export function fromBotAngles(yaw: number, pitch: number): { yaw: number; pitch: number } {
+  return { yaw: normalizeYaw(Math.PI - yaw), pitch: -pitch };
+}
+
+export function toBotAngles(yaw: number, pitch: number): { yaw: number; pitch: number } {
+  return { yaw: normalizeYaw(Math.PI - yaw), pitch: -pitch };
+}
+
 export function compassFromYaw(yaw: number): DirectionName {
   // yaw 0 -> south, yaw 90 -> west, yaw 180/-180 -> north, yaw -90 -> east.
   const deg = ((normalizeAngleDeg((yaw * 180) / Math.PI) % 360) + 360) % 360;

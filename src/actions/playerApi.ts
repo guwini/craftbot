@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import minecraftData from 'minecraft-data';
 import type { IndexedData } from 'minecraft-data';
 import type { Bot } from 'mineflayer';
@@ -11,7 +12,9 @@ import type { EventBus } from '../runtime/events.js';
 import { delay, raceAbort, throwIfInterrupted, withTimeout, type JobContext } from '../runtime/context.js';
 import { errorMessage, Interrupt } from '../util/errors.js';
 import {
+  directionFromYawPitch,
   distance,
+  fromBotAngles,
   isFiniteVec,
   relativeTo,
   round1,
@@ -20,7 +23,7 @@ import {
   type Vec3Like,
 } from '../util/geometry.js';
 import type { ContainerItem, WorldMemory } from '../memory/worldMemory.js';
-import type { ApiMethod } from '../runtime/apiSurface.js';
+import { ACTION_API_METHODS, type ApiMethod } from '../runtime/apiSurface.js';
 import { Humanizer } from './humanize.js';
 
 const { goals, Movements } = pathfinderPkg;
@@ -126,6 +129,94 @@ const FUEL_UNITS: Record<string, number> = {
 
 const FUEL_PRIORITY = ['coal', 'charcoal', 'coal_block', 'blaze_rod', 'dried_kelp_block', 'oak_planks', 'spruce_planks', 'birch_planks', 'stick', 'oak_log'];
 
+/** Methods that touch the bot and therefore share the global action lock. */
+const LOCKED_METHODS: ReadonlySet<string> = new Set<string>([
+  ...ACTION_API_METHODS.filter((method) => method !== 'wait'),
+  'lookAround',
+  'inspect',
+]);
+
+/** Standard hint attached to failures so the model knows a useful next step. */
+const FAILURE_SUGGESTIONS: Record<string, string> = {
+  not_connected: 'Call bot_connect first, then retry.',
+  missing_arguments: 'Check the tool schema and pass the required fields.',
+  invalid_target: 'Pass an opaque handle (blk_* or mob_*) or a {x,y,z} position.',
+  unknown_target: 'Use a handle from look_around, scan, or recall.',
+  unknown_item: 'Check the item name with inventory().',
+  out_of_reach: 'Walk closer with goto or move, then retry.',
+  not_visible: 'Get a clear line of sight to the target first.',
+  target_not_visible: 'Look around or move closer to see the target again.',
+  block_not_loaded: 'Look toward the area so the block loads, then retry.',
+  cannot_dig: 'Pick a solid block that can be dug in survival.',
+  not_diggable: 'Pick a block that can be dug in survival.',
+  invalid_face: 'Use top, bottom, north, south, east, or west.',
+  invalid_support: 'Place against a solid block, not air or liquid.',
+  no_held_item: 'Equip an item or pass item to place/use.',
+  held_item_not_placeable: 'Hold a placeable block, or pass item with a block name.',
+  item_not_in_inventory: 'Check inventory() for items you really have.',
+  item_not_in_container: 'Open the container and check its contents first.',
+  place_occupied: 'Choose another face or clear the space first.',
+  place_unconfirmed: 'Check whether the block appeared; try another face if the space is blocked.',
+  place_timeout: 'Retry once; if it fails again, choose a different spot.',
+  dig_timeout: 'Check the tool and try again; some blocks need the right tool.',
+  goal_not_observed: 'Look toward the place first, or use an observed handle or saved waypoint.',
+  no_path: 'Try a closer visible target, or walk to a nearby point first.',
+  waypoint_not_found: 'List saved waypoints with memory_waypoints.',
+  inventory_full: 'Store or drop items to free inventory slots.',
+  container_empty: 'Pick a container that has items.',
+  container_full: 'Free space in the container or take something out first.',
+  no_open_window: 'Use open_container first, or pass target to this tool.',
+  window_already_open: 'Close the open window with close_container first.',
+  window_closed: 'Open the container again and retry.',
+  click_timeout: 'Check the window state and retry.',
+  not_a_container: 'Choose a chest, barrel, furnace, shulker box, or other container block.',
+  not_a_bed: 'Target a bed block.',
+  bed_not_found: 'Look around for a bed within reach.',
+  bed_unsafe: 'Fight nearby monsters or move to a safer bed.',
+  bed_obstructed: 'Clear the space around the bed.',
+  not_night: 'Wait for night or a thunderstorm.',
+  already_sleeping: 'Wait until you wake up.',
+  no_food: 'Get food first.',
+  not_food: 'Choose a food item.',
+  not_hungry: 'No need to eat right now.',
+  eat_failed: 'Retry with a different food item.',
+  missing_ingredients: 'Gather the missing materials first; check inventory().',
+  no_recipe: 'Check the item name; this item has no crafting recipe.',
+  crafting_table_not_found: 'Look around for a crafting table or place one nearby.',
+  craft_timeout: 'Check inventory(); the craft may have finished on the server.',
+  craft_incomplete: 'Check inventory() and craft the remaining amount if needed.',
+  craft_failed: 'Check inventory() and the recipe, then retry.',
+  no_smelt_recipe: 'Check the item name; it cannot be smelted or cooked.',
+  missing_fuel: 'Get fuel such as coal, charcoal, or planks.',
+  not_a_fuel: 'Use coal, charcoal, planks, wood, or another known fuel.',
+  furnace_not_found: 'Look around for a furnace or place one nearby.',
+  furnace_not_empty: 'Open the furnace and take out its items first.',
+  furnace_closed: 'Open the furnace again and retry.',
+  furnace_timeout: 'Check the furnace and retry.',
+  smelt_timeout: 'Check the furnace; some items may have finished.',
+  smelt_incomplete: 'Check the furnace and inventory; retry the remaining amount.',
+  smelt_failed: 'Check the furnace and inventory, then retry.',
+  no_suitable_tool: 'Craft or find a suitable tool first.',
+  equip_failed: 'Move the item into the hotbar and retry select_hotbar.',
+  invalid_purpose: 'Use purpose=dig or purpose=weapon.',
+  invalid_direction: 'Use forward/strafe values from -1 to 1.',
+  invalid_duration: 'Check the allowed duration range.',
+  empty_move: 'Set at least one movement control.',
+  invalid_slot: 'Check the slot number in the tool description.',
+  invalid_button: 'Use button 0 or 1.',
+  invalid_click_mode: 'Use mode 0 (normal) or 1 (shift-click).',
+  invalid_count: 'Use a positive whole number within the allowed range.',
+  invalid_radius: 'Use a small positive radius.',
+  commands_forbidden: 'This bot cannot run server commands. Use normal chat or actions.',
+  attack_failed: 'Try again while the target is still in reach.',
+  look_failed: 'Try looking again with a valid target or angles.',
+  move_failed: 'Try a shorter move.',
+  equip_failed_note: 'Check the inventory and retry.',
+  sleep_failed: 'Check that the bed is safe and unobstructed.',
+  use_failed: 'Hold the right item and retry.',
+  no_offhand_item: 'Put an item in the off-hand slot first.',
+};
+
 function asRecord(value: unknown): Args {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Args) : {};
 }
@@ -170,6 +261,8 @@ export class PlayerApi {
   private readonly humanizer: Humanizer;
   private lastAttackAt = 0;
   private openContainerPos: Vec3Like | null = null;
+  private readonly actionLockStore = new AsyncLocalStorage<boolean>();
+  private actionLockTail: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly config: AppConfig,
@@ -253,11 +346,29 @@ export class PlayerApi {
   }
 
   private notConnected(): ActionResult {
-    return { ok: false, reason: 'not_connected', state_delta: {} };
+    return { ok: false, reason: 'not_connected', state_delta: {}, suggest: 'Call bot_connect first, then retry.' };
+  }
+
+  /** Serialize game actions across direct tool calls, jobs, and watcher built-ins. */
+  private async withActionLock<T>(work: () => Promise<T>, ctx?: JobContext | null): Promise<T> {
+    if (this.actionLockStore.getStore()) return work();
+    const previous = this.actionLockTail;
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    this.actionLockTail = previous.then(() => current);
+    try {
+      await raceAbort(previous, ctx);
+      return await this.actionLockStore.run(true, work);
+    } finally {
+      release();
+    }
   }
 
   private failure(before: Snapshot | null, reason: string, extra: Record<string, unknown> = {}): ActionResult {
-    return this.finish(before, false, reason, extra);
+    const suggest = typeof extra.suggest === 'string'
+      ? extra.suggest
+      : (FAILURE_SUGGESTIONS[reason] ?? 'Read the reason and change the approach before retrying.');
+    return this.finish(before, false, reason, { ...extra, suggest });
   }
 
   private withPosition(extra: Record<string, unknown>, position: Vec3Like): Record<string, unknown> {
@@ -279,6 +390,42 @@ export class PlayerApi {
     await this.humanizer.smoothLook(bot, yaw, pitch, ctx);
   }
 
+  /** Unit look vector in the same convention as yawPitchTo / visibility. */
+  private lookDirection(bot: Bot): Vec3Like {
+    const angles = fromBotAngles(bot.entity.yaw ?? 0, bot.entity.pitch ?? 0);
+    return directionFromYawPitch(angles.yaw, angles.pitch);
+  }
+
+  /** Pick the block face the eye can see, plus the center point of that face. */
+  private blockFaceToward(bot: Bot, pos: Vec3Like): { name: keyof typeof FACE_VECTORS; vector: Vec3Like; point: Vec3Like } {
+    const eye = this.eyePosition(bot);
+    const base = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    const center = this.blockCenter(base);
+    const candidates: Array<{ name: keyof typeof FACE_VECTORS; overhang: number }> = [
+      { name: 'west', overhang: base.x - eye.x },
+      { name: 'east', overhang: eye.x - (base.x + 1) },
+      { name: 'bottom', overhang: base.y - eye.y },
+      { name: 'top', overhang: eye.y - (base.y + 1) },
+      { name: 'north', overhang: base.z - eye.z },
+      { name: 'south', overhang: eye.z - (base.z + 1) },
+    ];
+    let chosen = candidates[0];
+    for (const candidate of candidates) {
+      if (candidate.overhang > chosen.overhang) chosen = candidate;
+    }
+    const face = chosen.overhang > 0 ? chosen.name : 'top';
+    const vector = FACE_VECTORS[face];
+    return {
+      name: face,
+      vector,
+      point: {
+        x: center.x + vector.x * 0.5,
+        y: center.y + vector.y * 0.5,
+        z: center.z + vector.z * 0.5,
+      },
+    };
+  }
+
   private resolveBlockTarget(target: unknown): ResolvedBlock {
     if (typeof target === 'string') {
       if (!target.startsWith('blk_')) return { ok: false, reason: 'unknown_target' };
@@ -291,22 +438,16 @@ export class PlayerApi {
     return { ok: true, pos: { x: Math.floor(target.x), y: Math.floor(target.y), z: Math.floor(target.z) }, handle: null };
   }
 
-  private nearestVisibleFurnace(bot: Bot, blockName: string): BotBlock | null {
-    const feet = bot.entity.position;
+  private findReachableBlock(bot: Bot, predicate: (name: string) => boolean): BotBlock | null {
     const eye = this.eyePosition(bot);
-    const blocks = this.perception.observed.findBlocks(
-      this.perception.dimension(),
-      feet,
-      Math.ceil(this.config.limits.max_reach) + 1,
-      (name) => name === blockName,
-      16,
-    );
+    const radius = Math.max(24, Math.ceil(this.config.limits.max_reach) + 1);
+    const blocks = this.perception.observed.findBlocks(this.perception.dimension(), bot.entity.position, radius, predicate, 24);
     let best: { block: BotBlock; dist: number } | null = null;
     for (const entry of blocks) {
       const center = this.blockCenter(entry);
       const dist = distance(eye, center);
       if (dist > this.config.limits.max_reach + 0.01) continue;
-      if (!this.perception.isBlockVisibleNow(entry)) continue;
+      if (!this.perception.hasLineOfSightToBlock(entry)) continue;
       const block = bot.blockAt(new Vec3(entry.x, entry.y, entry.z));
       if (block && (best === null || dist < best.dist)) {
         best = { block, dist };
@@ -315,22 +456,85 @@ export class PlayerApi {
     return best?.block ?? null;
   }
 
+  private nearestObservedBlock(bot: Bot, predicate: (name: string) => boolean): { handle: string; pos: Vec3Like } | null {
+    const dimension = this.perception.dimension();
+    const blocks = this.perception.observed.findBlocks(dimension, bot.entity.position, 24, predicate, 16);
+    const nearest = blocks[0];
+    if (!nearest) return null;
+    return {
+      pos: { x: nearest.x, y: nearest.y, z: nearest.z },
+      handle: this.perception.issueBlockHandle(dimension, nearest),
+    };
+  }
+
+  private freeInventorySlots(bot: Bot): number {
+    const slots = bot.inventory?.slots ?? [];
+    let free = 0;
+    for (let slot = 9; slot <= 44; slot += 1) {
+      const item = slots[slot] as { name?: string } | null | undefined;
+      if (!item?.name) free += 1;
+    }
+    return free;
+  }
+
+  private inventoryGained(before: Record<string, number>, after: Record<string, number>): number {
+    let total = 0;
+    for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const diff = (after[name] ?? 0) - (before[name] ?? 0);
+      if (diff > 0) total += diff;
+    }
+    return total;
+  }
+
+  private inventoryLost(before: Record<string, number>, after: Record<string, number>): number {
+    let total = 0;
+    for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const diff = (before[name] ?? 0) - (after[name] ?? 0);
+      if (diff > 0) total += diff;
+    }
+    return total;
+  }
+
+  private inventoryPositiveDelta(before: Record<string, number>, after: Record<string, number>): Record<string, number> {
+    const delta: Record<string, number> = {};
+    for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const diff = (after[name] ?? 0) - (before[name] ?? 0);
+      if (diff > 0) delta[name] = diff;
+    }
+    return delta;
+  }
+
+  private inventoryNegativeDelta(before: Record<string, number>, after: Record<string, number>): Record<string, number> {
+    const delta: Record<string, number> = {};
+    for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      const diff = (before[name] ?? 0) - (after[name] ?? 0);
+      if (diff > 0) delta[name] = diff;
+    }
+    return delta;
+  }
+
+  private windowInventoryStart(window: BotWindow): number {
+    const value = (window as unknown as { inventoryStart?: number }).inventoryStart;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    return Math.max(0, (window.slots ?? []).length - 36);
+  }
+
   // ---------- Perception-facing methods ----------
 
   status(): Record<string, unknown> {
     return this.perception.status();
   }
 
-  lookAround(): Record<string, unknown> {
-    return this.perception.lookAround();
+  lookAround(ctx?: JobContext | null): Promise<Record<string, unknown>> {
+    return this.perception.lookAround(ctx);
   }
 
   scan(name: string, radius?: number): Record<string, unknown> {
     return this.perception.scan(name, radius);
   }
 
-  inspect(target: string | Vec3Like): Record<string, unknown> {
-    return this.perception.inspect(target);
+  inspect(target: string | Vec3Like, ctx?: JobContext | null): Promise<Record<string, unknown>> {
+    return this.perception.inspect(target, ctx);
   }
 
   recall(query: string): Promise<Record<string, unknown>> {
@@ -389,8 +593,9 @@ export class PlayerApi {
     const bot = this.bot();
     if (!bot) return this.notConnected();
     const before = this.snapshot();
-    let yaw = bot.entity.yaw ?? 0;
-    let pitch = bot.entity.pitch ?? 0;
+    const pose = this.perception.pose();
+    let yaw = pose?.yaw ?? 0;
+    let pitch = pose?.pitch ?? 0;
     const target = args.target;
     if (target !== undefined && target !== null) {
       let point: Vec3Like | null = null;
@@ -442,26 +647,60 @@ export class PlayerApi {
     const resolved = this.resolveBlockTarget(args.target);
     if (!resolved.ok) return this.failure(before, resolved.reason);
     const pos = resolved.pos;
-    const eye = this.eyePosition(bot);
     const center = this.blockCenter(pos);
-    const dist = distance(eye, center);
+    const dist = distance(this.eyePosition(bot), center);
     if (dist > this.config.limits.max_reach + 0.01) return this.failure(before, 'out_of_reach', { distance: round1(dist), max: this.config.limits.max_reach });
-    const visibleNow = this.perception.isBlockVisibleNow(pos);
-    if (!visibleNow) return this.failure(before, 'not_visible');
     const block = bot.blockAt(new Vec3(pos.x, pos.y, pos.z));
     if (!block) return this.failure(before, 'block_not_loaded');
     const data = this.mcData.blocksByName[block.name];
     if (block.name === 'air' || block.name === 'cave_air' || block.name === 'void_air' || block.name === 'water' || block.name === 'lava') {
       return this.failure(before, 'cannot_dig', { block: block.name });
     }
-    if (!(data?.diggable ?? block.diggable) || distance(eye, center) > this.config.limits.max_reach + 0.01) {
+    if (!(data?.diggable ?? block.diggable)) {
       return this.failure(before, 'not_diggable', { block: block.name });
     }
+    // Line of sight does not depend on facing. Check it before turning so an
+    // occluded block still fails fast instead of spinning toward a wall.
+    if (!this.perception.hasLineOfSightToBlock(pos)) {
+      return this.failure(before, 'not_visible', {
+        ...this.withPosition({}, pos),
+        note: 'Line of sight to the block is blocked by another block.',
+      });
+    }
+    const face = this.blockFaceToward(bot, pos);
+    const tool = this.chooseBestTool(bot, block.name, 'dig');
     const handle = this.perception.markBlockObserved(pos, block.name);
+    let keepLooking: (() => void) | null = null;
     try {
-      await this.lookAtPoint(bot, center, ctx);
+      // Turn smoothly toward the face first, then dig that face. Mineflayer is
+      // told to use the real face (not forceLook 'ignore') so the bot cannot
+      // break a block while actually looking elsewhere.
+      await this.lookAtPoint(bot, face.point, ctx);
+      if (tool.item && bot.heldItem?.name !== tool.item.name) {
+        try {
+          await raceAbort(bot.equip(tool.item, 'hand'), ctx);
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+          // Keep digging with the current item if equipping fails.
+        }
+      }
       await this.humanizer.pause('action', ctx);
-      const digging = bot.dig(block, 'ignore');
+      const aimPoint = new Vec3(face.point.x, face.point.y, face.point.z);
+      const maxCos = Math.cos((10 * Math.PI) / 180);
+      keepLooking = () => {
+        if (!bot.entity?.position) return;
+        const eye = this.eyePosition(bot);
+        const dx = face.point.x - eye.x;
+        const dy = face.point.y - eye.y;
+        const dz = face.point.z - eye.z;
+        const length = Math.hypot(dx, dy, dz) || 1;
+        const look = this.lookDirection(bot);
+        if ((look.x * dx + look.y * dy + look.z * dz) / length < maxCos) {
+          void bot.lookAt(aimPoint, true).catch(() => {});
+        }
+      };
+      bot.on('physicsTick' as never, keepLooking as never);
+      const digging = bot.dig(block, true, new Vec3(face.vector.x, face.vector.y, face.vector.z));
       let abortListener: (() => void) | null = null;
       if (ctx) {
         abortListener = () => {
@@ -481,16 +720,52 @@ export class PlayerApi {
       }
       await this.humanizer.pause('action', ctx);
       const afterBlock = bot.blockAt(new Vec3(pos.x, pos.y, pos.z));
+      let removed = false;
       if (!afterBlock || afterBlock.name === 'air' || afterBlock.name === 'cave_air' || afterBlock.name === 'void_air') {
         this.perception.noteBlockRemoved(pos);
+        removed = true;
       } else {
         this.perception.markBlockObserved(pos, afterBlock.name);
       }
-      return this.finish(before, true, null, { block: block.name, target: handle, ...this.withPosition({}, pos) });
+      // Pick up the drop that landed near the broken block (best effort).
+      let collected = 0;
+      let collectReason: string | null = null;
+      if (removed && args.collect !== false) {
+        try {
+          await delay(120, ctx);
+          this.perception.refresh(true);
+          const nearDrops = this.perception.observed
+            .listEntities(this.perception.dimension(), { inViewOnly: true, limit: 20 })
+            .filter((record) => record.kind === 'item' && distance(pos, record) <= 4.5);
+          if (nearDrops.length > 0) {
+            const pick = await this.collectDrops({ radius: 4.5 }, ctx);
+            collected = Number(pick.collected ?? 0);
+            if (!pick.ok) collectReason = String(pick.reason ?? 'collect_failed');
+          }
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+          collectReason = errorMessage(error);
+        }
+      }
+      return this.finish(before, true, null, {
+        block: block.name,
+        target: handle,
+        face: face.name,
+        collected,
+        ...(collectReason ? { collect_note: `Could not collect the drop (${collectReason}).` } : {}),
+        ...this.withPosition({}, pos),
+      });
     } catch (error) {
+      try {
+        bot.stopDigging();
+      } catch {
+        // no-op
+      }
       if (error instanceof Interrupt) throw error;
       const msg = errorMessage(error);
       return this.failure(before, /timeout|timed out/i.test(msg) ? 'dig_timeout' : 'dig_failed', { detail: msg });
+    } finally {
+      if (keepLooking) bot.removeListener('physicsTick' as never, keepLooking as never);
     }
   }
 
@@ -499,9 +774,8 @@ export class PlayerApi {
     const bot = this.bot();
     if (!bot) return this.notConnected();
     const before = this.snapshot();
-    const faceName = (asString(args.face) ?? 'top').toLowerCase();
-    const faceVec = FACE_VECTORS[faceName];
-    if (!faceVec) return this.failure(before, 'invalid_face', { allowed: Object.keys(FACE_VECTORS) });
+    const explicitFace = asString(args.face)?.toLowerCase() ?? null;
+    if (explicitFace && !FACE_VECTORS[explicitFace]) return this.failure(before, 'invalid_face', { allowed: Object.keys(FACE_VECTORS) });
     const resolved = this.resolveBlockTarget(args.target);
     if (!resolved.ok) return this.failure(before, resolved.reason);
     const refPos = resolved.pos;
@@ -509,31 +783,137 @@ export class PlayerApi {
     const refCenter = this.blockCenter(refPos);
     const dist = distance(eye, refCenter);
     if (dist > this.config.limits.max_reach + 0.01) return this.failure(before, 'out_of_reach', { distance: round1(dist), max: this.config.limits.max_reach });
-    if (!this.perception.isBlockVisibleNow(refPos)) return this.failure(before, 'not_visible');
     const refBlock = bot.blockAt(new Vec3(refPos.x, refPos.y, refPos.z));
     if (!refBlock || refBlock.name === 'air' || refBlock.name === 'water' || refBlock.name === 'lava') {
       return this.failure(before, 'invalid_support', { block: refBlock?.name ?? null });
     }
+    // Equip the requested item by name so the model does not have to select it first.
+    const requestedItem = asString(args.item);
+    if (requestedItem) {
+      const found = (bot.inventory.items() as BotItem[]).find((item) => item.name === requestedItem) ?? null;
+      if (!found) return this.failure(before, 'item_not_in_inventory', { item: requestedItem });
+      if (bot.heldItem?.name !== requestedItem) {
+        try {
+          await this.humanizer.pause('action', ctx);
+          await raceAbort(bot.equip(found, 'hand'), ctx);
+          await this.humanizer.pause('action', ctx);
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+          return this.failure(before, 'equip_failed', { detail: errorMessage(error), item: requestedItem });
+        }
+      }
+    }
     const held = bot.heldItem as BotItem | null;
     if (!held) return this.failure(before, 'no_held_item');
     if (!this.mcData.blocksByName[held.name]) return this.failure(before, 'held_item_not_placeable', { held_item: held.name });
-    const dest = { x: refPos.x + faceVec.x, y: refPos.y + faceVec.y, z: refPos.z + faceVec.z };
-    const existing = bot.blockAt(new Vec3(dest.x, dest.y, dest.z));
-    const replaceable = !existing || ['air', 'cave_air', 'void_air', 'water', 'short_grass', 'grass', 'fern', 'dead_bush', 'snow', 'vine'].includes(existing.name);
-    if (!replaceable) return this.failure(before, 'place_occupied', { block: existing?.name ?? 'unknown' });
+
+    const toward = this.blockFaceToward(bot, refPos);
+    const faceOrder: Array<keyof typeof FACE_VECTORS> = [];
+    const pushFace = (name: keyof typeof FACE_VECTORS): void => {
+      if (!faceOrder.includes(name)) faceOrder.push(name);
+    };
+    if (explicitFace) pushFace(explicitFace as keyof typeof FACE_VECTORS);
+    pushFace(toward.name);
+    const facePoint = (name: keyof typeof FACE_VECTORS): Vec3Like => {
+      const vector = FACE_VECTORS[name];
+      return {
+        x: refCenter.x + vector.x * 0.5,
+        y: refCenter.y + vector.y * 0.5,
+        z: refCenter.z + vector.z * 0.5,
+      };
+    };
+    for (const name of (Object.keys(FACE_VECTORS) as Array<keyof typeof FACE_VECTORS>).sort((a, b) => distance(eye, facePoint(a)) - distance(eye, facePoint(b)))) {
+      pushFace(name);
+    }
+
+    const feetPos = bot.entity.position;
+    const selfCells = new Set([
+      `${Math.floor(feetPos.x)},${Math.floor(feetPos.y)},${Math.floor(feetPos.z)}`,
+      `${Math.floor(feetPos.x)},${Math.floor(feetPos.y + 1)},${Math.floor(feetPos.z)}`,
+    ]);
+    let chosen: { name: keyof typeof FACE_VECTORS; vector: Vec3Like; dest: Vec3Like; lookPoint: Vec3Like; existingName: string | null } | null = null;
+    let occupied: string | null = null;
+    let blockedSight = false;
+    for (const name of faceOrder) {
+      const vector = FACE_VECTORS[name];
+      const dest = { x: refPos.x + vector.x, y: refPos.y + vector.y, z: refPos.z + vector.z };
+      if (selfCells.has(`${dest.x},${dest.y},${dest.z}`)) {
+        occupied = occupied ?? 'player';
+        continue;
+      }
+      const existing = bot.blockAt(new Vec3(dest.x, dest.y, dest.z));
+      const existingData = existing ? this.mcData.blocksByName[existing.name] : undefined;
+      const replaceable = !existing
+        || existing.name === 'water'
+        || existing.name === 'lava'
+        || existing.name === 'air'
+        || existing.name === 'cave_air'
+        || existing.name === 'void_air'
+        || existingData?.boundingBox === 'empty';
+      if (!replaceable) {
+        occupied = occupied ?? (existing?.name ?? 'unknown');
+        continue;
+      }
+      const lookPoint = facePoint(name);
+      if (distance(eye, lookPoint) > this.config.limits.max_reach + 0.5) continue;
+      if (!this.perception.hasLineOfSightToPoint(lookPoint)) {
+        blockedSight = true;
+        continue;
+      }
+      chosen = { name, vector, dest, lookPoint, existingName: existing?.name ?? null };
+      break;
+    }
+    if (!chosen) {
+      if (occupied !== null) {
+        return this.failure(before, 'place_occupied', {
+          block: occupied,
+          tried_faces: faceOrder,
+          ...(occupied === 'player' ? { note: 'You are standing where the block would go. Move away first.' } : {}),
+          ...(blockedSight ? { note_other_faces: 'Other faces were also blocked by line of sight.' } : {}),
+        });
+      }
+      return this.failure(before, 'not_visible', { note: 'No reachable face of that block has clear line of sight.' });
+    }
+    const choice = chosen;
     try {
-      const lookPoint = { x: refCenter.x + faceVec.x * 0.5, y: refCenter.y + faceVec.y * 0.5, z: refCenter.z + faceVec.z * 0.5 };
-      await this.lookAtPoint(bot, lookPoint, ctx);
+      await this.lookAtPoint(bot, choice.lookPoint, ctx);
       await this.humanizer.pause('action', ctx);
-      await raceAbort(withTimeout(bot.placeBlock(refBlock, new Vec3(faceVec.x, faceVec.y, faceVec.z)), 8000, 'place_timeout'), ctx);
+      await raceAbort(withTimeout(bot.placeBlock(refBlock, new Vec3(choice.vector.x, choice.vector.y, choice.vector.z)), 8000, 'place_timeout'), ctx);
       await this.humanizer.pause('action', ctx);
-      const placed = bot.blockAt(new Vec3(dest.x, dest.y, dest.z));
-      this.perception.markBlockObserved(dest, placed?.name ?? held.name);
-      return this.finish(before, true, null, { placed: held.name, ...this.withPosition({}, dest) });
+      const checkPlaced = (): { changed: boolean; name: string | null; heldAfter: number } => {
+        const block = bot.blockAt(new Vec3(choice.dest.x, choice.dest.y, choice.dest.z));
+        const name = block?.name ?? null;
+        return {
+          changed: name !== null && name !== choice.existingName && name !== 'air' && name !== 'cave_air' && name !== 'void_air',
+          name,
+          heldAfter: this.inventoryCounts(bot)[held.name] ?? 0,
+        };
+      };
+      const heldBefore = before?.inventory[held.name] ?? 0;
+      let check = checkPlaced();
+      if (!check.changed && check.heldAfter >= heldBefore) {
+        await delay(150, ctx);
+        check = checkPlaced();
+      }
+      if (!check.changed && check.heldAfter >= heldBefore) {
+        return this.failure(before, 'place_unconfirmed', {
+          placed: held.name,
+          face: choice.name,
+          ...this.withPosition({}, choice.dest),
+          note: 'The place request finished, but the block did not appear and no item left the inventory.',
+        });
+      }
+      this.perception.markBlockObserved(choice.dest, check.name ?? held.name);
+      return this.finish(before, true, null, {
+        placed: held.name,
+        face: choice.name,
+        verified: check.changed,
+        ...this.withPosition({}, choice.dest),
+      });
     } catch (error) {
       if (error instanceof Interrupt) throw error;
       const msg = errorMessage(error);
-      return this.failure(before, /timeout|timed out/i.test(msg) ? 'place_timeout' : 'place_failed', { detail: msg });
+      return this.failure(before, /timeout|timed out/i.test(msg) ? 'place_timeout' : 'place_failed', { detail: msg, face: choice.name });
     }
   }
 
@@ -543,6 +923,24 @@ export class PlayerApi {
     if (!bot) return this.notConnected();
     const before = this.snapshot();
     const offhand = args.offhand === true;
+    const requestedItem = asString(args.item);
+    if (requestedItem) {
+      const found = (bot.inventory.items() as BotItem[]).find((item) => item.name === requestedItem) ?? null;
+      if (!found) return this.failure(before, 'item_not_in_inventory', { item: requestedItem });
+      const current = offhand
+        ? (bot.inventory?.slots?.[45] as BotItem | null | undefined)
+        : (bot.heldItem as BotItem | null);
+      if (current?.name !== requestedItem) {
+        try {
+          await this.humanizer.pause('action', ctx);
+          await raceAbort(bot.equip(found, offhand ? 'off-hand' : 'hand'), ctx);
+          await this.humanizer.pause('action', ctx);
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+          return this.failure(before, 'equip_failed', { detail: errorMessage(error), item: requestedItem });
+        }
+      }
+    }
     const offhandItem = bot.inventory?.slots?.[45] as BotItem | null | undefined;
     const held = offhand ? offhandItem : (bot.heldItem as BotItem | null);
     if (!held) return this.failure(before, offhand ? 'no_offhand_item' : 'no_held_item');
@@ -569,32 +967,96 @@ export class PlayerApi {
     const before = this.snapshot();
     const handle = asString(args.handle) ?? asString(args.target);
     if (!handle) return this.failure(before, 'missing_arguments', { needed: ['handle'] });
-    const snapshot = this.perception.resolveEntitySnapshot(handle, true);
-    if (!snapshot) {
+    let snapshot = this.perception.resolveEntitySnapshot(handle, false);
+    let autoTurned = false;
+    let lookPoint: Vec3Like;
+    if (snapshot) {
+      if (snapshot.record.kind === 'item' || snapshot.record.kind === 'other') {
+        return this.failure(before, 'invalid_target', { kind: snapshot.record.kind });
+      }
+      const height = Number((snapshot.entity as BotEntity & { height?: number }).height ?? 1.8);
+      lookPoint = {
+        x: snapshot.entity.position.x,
+        y: snapshot.entity.position.y + Math.max(0.3, height * 0.6),
+        z: snapshot.entity.position.z,
+      };
+    } else {
       const remembered = this.perception.observed.getEntity(handle);
-      return this.failure(before, remembered ? 'target_not_visible' : 'unknown_target');
+      if (!remembered) return this.failure(before, 'unknown_target');
+      if (remembered.kind === 'item' || remembered.kind === 'other') {
+        return this.failure(before, 'invalid_target', { kind: remembered.kind });
+      }
+      lookPoint = { x: remembered.x, y: remembered.y + 0.9, z: remembered.z };
+      try {
+        await this.lookAtPoint(bot, lookPoint, ctx);
+        this.perception.refresh(true);
+        autoTurned = true;
+        snapshot = this.perception.resolveEntitySnapshot(handle, true);
+      } catch (error) {
+        if (error instanceof Interrupt) throw error;
+      }
+      if (!snapshot) {
+        return this.failure(before, 'target_not_visible', {
+          target: handle,
+          note: 'Turned toward the last sighting, but the target is not in sight now. Look around or move closer.',
+        });
+      }
     }
-    if (snapshot.record.kind === 'item' || snapshot.record.kind === 'other') {
-      return this.failure(before, 'invalid_target', { kind: snapshot.record.kind });
-    }
-    const height = Number((snapshot.entity as BotEntity & { height?: number }).height ?? 1.8);
-    const center: Vec3Like = {
-      x: snapshot.entity.position.x,
-      y: snapshot.entity.position.y + Math.max(0.3, height * 0.6),
-      z: snapshot.entity.position.z,
-    };
-    const dist = distance(this.eyePosition(bot), center);
-    if (dist > this.config.limits.entity_reach + 0.01) {
-      return this.failure(before, 'out_of_reach', { distance: round1(dist), max: this.config.limits.entity_reach });
+    const entityName = snapshot.record.name;
+    const initialDist = distance(this.eyePosition(bot), lookPoint);
+    if (initialDist > this.config.limits.entity_reach + 0.01) {
+      return this.failure(before, 'out_of_reach', { distance: round1(initialDist), max: this.config.limits.entity_reach });
     }
     try {
-      await this.lookAtPoint(bot, center, ctx);
+      await this.lookAtPoint(bot, lookPoint, ctx);
+      const visible = this.perception.resolveEntitySnapshot(handle, true);
+      if (!visible) {
+        return this.failure(before, 'target_not_visible', { note: 'The target is out of sight or behind a block.' });
+      }
+      const centerOf = (entity: BotEntity): Vec3Like => ({
+        x: entity.position.x,
+        y: entity.position.y + Math.max(0.3, Number((entity as BotEntity & { height?: number }).height ?? 1.8) * 0.6),
+        z: entity.position.z,
+      });
+      let liveCenter = centerOf(visible.entity);
+      let liveDist = distance(this.eyePosition(bot), liveCenter);
+      if (liveDist > this.config.limits.entity_reach + 0.01) {
+        return this.failure(before, 'out_of_reach', { distance: round1(liveDist), max: this.config.limits.entity_reach });
+      }
+      // Auto-equip the best weapon when one is available.
+      const weapon = this.chooseBestTool(bot, null, 'weapon');
+      let weaponEquipped: string | null = null;
+      if (weapon.item && bot.heldItem?.name !== weapon.item.name) {
+        try {
+          await raceAbort(bot.equip(weapon.item, 'hand'), ctx);
+          weaponEquipped = weapon.item.name;
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+        }
+      }
+      // Re-aim at the live position after equipping, then attack.
+      await this.lookAtPoint(bot, liveCenter, ctx);
+      const targetNow = this.perception.resolveEntitySnapshot(handle, true);
+      if (!targetNow) {
+        return this.failure(before, 'target_not_visible', { note: 'The target moved out of sight before the attack.' });
+      }
+      liveCenter = centerOf(targetNow.entity);
+      liveDist = distance(this.eyePosition(bot), liveCenter);
+      if (liveDist > this.config.limits.entity_reach + 0.01) {
+        return this.failure(before, 'out_of_reach', { distance: round1(liveDist), max: this.config.limits.entity_reach });
+      }
       await this.humanizer.attackCooldown(this.lastAttackAt, ctx);
       await this.humanizer.pause('action', ctx);
-      bot.attack(snapshot.entity);
+      bot.attack(targetNow.entity);
       this.lastAttackAt = Date.now();
       await this.humanizer.pause('action', ctx);
-      return this.finish(before, true, null, { target: handle, entity: snapshot.record.name });
+      return this.finish(before, true, null, {
+        target: handle,
+        entity: entityName,
+        weapon: bot.heldItem?.name ?? null,
+        ...(weaponEquipped ? { equipped_weapon: weaponEquipped } : {}),
+        ...(autoTurned ? { auto_turned: true } : {}),
+      });
     } catch (error) {
       if (error instanceof Interrupt) throw error;
       return this.failure(before, 'attack_failed', { detail: errorMessage(error) });
@@ -714,15 +1176,15 @@ export class PlayerApi {
     const center = this.blockCenter(pos);
     const dist = distance(eye, center);
     if (dist > this.config.limits.max_reach + 0.01) return this.failure(before, 'out_of_reach', { distance: round1(dist), max: this.config.limits.max_reach });
-    if (!this.perception.isBlockVisibleNow(pos) && !this.perception.observed.getBlock(this.perception.dimension(), pos.x, pos.y, pos.z)) {
-      return this.failure(before, 'not_visible');
-    }
     const block = bot.blockAt(new Vec3(pos.x, pos.y, pos.z));
     if (!block) return this.failure(before, 'block_not_loaded');
     const name = block.name;
     const isContainer = CONTAINER_BLOCKS.has(name) || name.endsWith('_shulker_box');
     if (!isContainer) return this.failure(before, 'not_a_container', { block: name });
     if (bot.currentWindow) return this.failure(before, 'window_already_open', { suggest: 'Close the open window first.' });
+    if (!this.perception.hasLineOfSightToBlock(pos)) {
+      return this.failure(before, 'not_visible', { note: 'Line of sight to the container is blocked.' });
+    }
     try {
       await this.lookAtPoint(bot, center, ctx);
       await this.humanizer.pause('container', ctx);
@@ -788,37 +1250,240 @@ export class PlayerApi {
     }
   }
 
+  async takeFromContainer(args: Args, ctx?: JobContext | null): Promise<ActionResult> {
+    throwIfInterrupted(ctx);
+    const bot = this.bot();
+    if (!bot) return this.notConnected();
+    const before = this.snapshot();
+    if (!bot.currentWindow && args.target !== undefined && args.target !== null) {
+      const opened = await this.openContainer({ target: args.target }, ctx);
+      if (!opened.ok) {
+        return this.failure(before, String(opened.reason ?? 'container_open_failed'), {
+          ...(opened.detail ? { detail: opened.detail } : {}),
+          target: args.target,
+        });
+      }
+    }
+    if (!bot.currentWindow) {
+      return this.failure(before, 'no_open_window', { note: 'Call open_container first, or pass target to open it.' });
+    }
+    const itemFilter = asString(args.item);
+    const maxCount = asNumber(args.count);
+    if (maxCount !== null && (!Number.isInteger(maxCount) || maxCount < 1 || maxCount > 2304)) {
+      return this.failure(before, 'invalid_count', { min: 1, max: 2304 });
+    }
+    const invBefore = this.inventoryCounts(bot);
+    let matched = false;
+    let closed = false;
+    let lastSig = this.inventorySignature(bot);
+    let totalMoved = 0;
+    try {
+      await this.humanizer.pause('container', ctx);
+      for (let guard = 0; guard < 80; guard += 1) {
+        throwIfInterrupted(ctx);
+        const current = bot.currentWindow;
+        if (!current) {
+          closed = true;
+          break;
+        }
+        if (maxCount !== null && totalMoved >= maxCount) break;
+        const start = this.windowInventoryStart(current);
+        const slots = (current.slots ?? []) as Array<{ name?: string; count?: number } | null>;
+        let slotIndex = -1;
+        for (let i = 0; i < Math.min(start, slots.length); i += 1) {
+          const item = slots[i];
+          if (!item?.name || !item.count) continue;
+          if (itemFilter && item.name !== itemFilter) continue;
+          slotIndex = i;
+          break;
+        }
+        if (slotIndex < 0) break;
+        matched = true;
+        await raceAbort(withTimeout(bot.clickWindow(slotIndex, 0, 1), 5000, 'click_timeout'), ctx);
+        const sig = this.inventorySignature(bot);
+        if (sig === lastSig) break;
+        lastSig = sig;
+        totalMoved = this.inventoryGained(invBefore, this.inventoryCounts(bot));
+      }
+      await this.humanizer.pause('container', ctx);
+      const now = bot.currentWindow;
+      if (closed || !now) {
+        return this.failure(before, 'window_closed', { moved_total: totalMoved, note: 'The container window closed before taking finished.' });
+      }
+      await this.rememberWindow(now);
+      if (totalMoved === 0) {
+        if (!matched) {
+          return itemFilter
+            ? this.failure(before, 'item_not_in_container', { item: itemFilter })
+            : this.failure(before, 'container_empty');
+        }
+        return this.failure(before, 'inventory_full', { note: 'No items moved; the inventory may be full.' });
+      }
+      return this.finish(before, true, null, {
+        action: 'taken',
+        item: itemFilter ?? 'any',
+        moved: this.inventoryPositiveDelta(invBefore, this.inventoryCounts(bot)),
+        moved_total: totalMoved,
+        ...(maxCount !== null && totalMoved > maxCount ? { note: 'Whole stacks are moved, so more than count may be taken.' } : {}),
+        window: this.windowSnapshot(now),
+      });
+    } catch (error) {
+      if (error instanceof Interrupt) throw error;
+      const msg = errorMessage(error);
+      return this.failure(before, /timeout|timed out/i.test(msg) ? 'click_timeout' : 'container_take_failed', { detail: msg, moved_total: totalMoved });
+    }
+  }
+
+  async putToContainer(args: Args, ctx?: JobContext | null): Promise<ActionResult> {
+    throwIfInterrupted(ctx);
+    const bot = this.bot();
+    if (!bot) return this.notConnected();
+    const before = this.snapshot();
+    const itemFilter = asString(args.item);
+    if (!itemFilter) return this.failure(before, 'missing_arguments', { needed: ['item'] });
+    const maxCount = asNumber(args.count);
+    if (maxCount !== null && (!Number.isInteger(maxCount) || maxCount < 1 || maxCount > 2304)) {
+      return this.failure(before, 'invalid_count', { min: 1, max: 2304 });
+    }
+    if (!bot.currentWindow && args.target !== undefined && args.target !== null) {
+      const opened = await this.openContainer({ target: args.target }, ctx);
+      if (!opened.ok) {
+        return this.failure(before, String(opened.reason ?? 'container_open_failed'), {
+          ...(opened.detail ? { detail: opened.detail } : {}),
+          target: args.target,
+        });
+      }
+    }
+    if (!bot.currentWindow) {
+      return this.failure(before, 'no_open_window', { note: 'Call open_container first, or pass target to open it.' });
+    }
+    const invBefore = this.inventoryCounts(bot);
+    if ((invBefore[itemFilter] ?? 0) <= 0) return this.failure(before, 'item_not_in_inventory', { item: itemFilter });
+    let matched = false;
+    let closed = false;
+    let lastSig = this.inventorySignature(bot);
+    let totalMoved = 0;
+    try {
+      await this.humanizer.pause('container', ctx);
+      for (let guard = 0; guard < 80; guard += 1) {
+        throwIfInterrupted(ctx);
+        const current = bot.currentWindow;
+        if (!current) {
+          closed = true;
+          break;
+        }
+        if (maxCount !== null && totalMoved >= maxCount) break;
+        const start = this.windowInventoryStart(current);
+        const slots = (current.slots ?? []) as Array<{ name?: string; count?: number } | null>;
+        let slotIndex = -1;
+        for (let i = start; i < slots.length; i += 1) {
+          const item = slots[i];
+          if (!item?.name || !item.count) continue;
+          if (item.name !== itemFilter) continue;
+          slotIndex = i;
+          break;
+        }
+        if (slotIndex < 0) break;
+        matched = true;
+        await raceAbort(withTimeout(bot.clickWindow(slotIndex, 0, 1), 5000, 'click_timeout'), ctx);
+        const sig = this.inventorySignature(bot);
+        if (sig === lastSig) break;
+        lastSig = sig;
+        totalMoved = this.inventoryLost(invBefore, this.inventoryCounts(bot));
+      }
+      await this.humanizer.pause('container', ctx);
+      const now = bot.currentWindow;
+      if (closed || !now) {
+        return this.failure(before, 'window_closed', { moved_total: totalMoved, note: 'The container window closed before putting finished.' });
+      }
+      await this.rememberWindow(now);
+      if (totalMoved === 0) {
+        if (!matched) return this.failure(before, 'item_not_in_inventory', { item: itemFilter });
+        return this.failure(before, 'container_full', { note: 'No items moved; the container may be full.' });
+      }
+      return this.finish(before, true, null, {
+        action: 'put',
+        item: itemFilter,
+        moved: this.inventoryNegativeDelta(invBefore, this.inventoryCounts(bot)),
+        moved_total: totalMoved,
+        ...(maxCount !== null && totalMoved > maxCount ? { note: 'Whole stacks are moved, so more than count may be moved.' } : {}),
+        window: this.windowSnapshot(now),
+      });
+    } catch (error) {
+      if (error instanceof Interrupt) throw error;
+      const msg = errorMessage(error);
+      return this.failure(before, /timeout|timed out/i.test(msg) ? 'click_timeout' : 'container_put_failed', { detail: msg, moved_total: totalMoved });
+    }
+  }
+
   // ---------- Trusted built-ins ----------
 
   private async resolveGotoTarget(target: unknown): Promise<
-    | { ok: true; destination: Vec3Like; label: string; goalRange: number; entityVisible: boolean }
+    | {
+        ok: true;
+        kind: 'entity' | 'block' | 'waypoint' | 'position';
+        entityHandle: string | null;
+        destination: Vec3Like;
+        lookPoint: Vec3Like;
+        label: string;
+        goalRange: number;
+      }
     | { ok: false; reason: string }
   > {
     if (typeof target === 'string') {
       if (target.startsWith('mob_')) {
-        const snap = this.perception.resolveEntitySnapshot(target, true);
+        const snap = this.perception.resolveEntitySnapshot(target, false);
         if (!snap) {
           return { ok: false, reason: this.perception.observed.getEntity(target) ? 'target_not_visible' : 'unknown_target' };
         }
+        const height = Number((snap.entity as BotEntity & { height?: number }).height ?? 1.8);
+        const p = snap.entity.position;
         return {
           ok: true,
-          destination: { x: snap.entity.position.x, y: snap.entity.position.y, z: snap.entity.position.z },
+          kind: 'entity',
+          entityHandle: target,
+          destination: { x: p.x, y: p.y, z: p.z },
+          lookPoint: { x: p.x, y: p.y + Math.max(0.3, height * 0.6), z: p.z },
           label: `entity:${snap.record.name}`,
           goalRange: 2,
-          entityVisible: true,
         };
       }
       if (target.startsWith('blk_')) {
         const resolved = this.resolveBlockTarget(target);
         if (!resolved.ok) return resolved;
-        return { ok: true, destination: resolved.pos, label: `block:${target}`, goalRange: 1.5, entityVisible: false };
+        return {
+          ok: true,
+          kind: 'block',
+          entityHandle: null,
+          destination: resolved.pos,
+          lookPoint: this.blockCenter(resolved.pos),
+          label: `block:${target}`,
+          goalRange: 1.5,
+        };
       }
       const wp = await this.memory.getWaypoint(target.toLowerCase());
       if (!wp) return { ok: false, reason: 'waypoint_not_found' };
-      return { ok: true, destination: wp.position, label: `waypoint:${wp.name}`, goalRange: 1, entityVisible: false };
+      return {
+        ok: true,
+        kind: 'waypoint',
+        entityHandle: null,
+        destination: wp.position,
+        lookPoint: this.blockCenter(wp.position),
+        label: `waypoint:${wp.name}`,
+        goalRange: 1,
+      };
     }
     if (isFiniteVec(target)) {
-      return { ok: true, destination: { x: Math.floor(target.x), y: Math.floor(target.y), z: Math.floor(target.z) }, label: 'position', goalRange: 1, entityVisible: false };
+      const destination = { x: Math.floor(target.x), y: Math.floor(target.y), z: Math.floor(target.z) };
+      return {
+        ok: true,
+        kind: 'position',
+        entityHandle: null,
+        destination,
+        lookPoint: this.blockCenter(destination),
+        label: 'position',
+        goalRange: 1,
+      };
     }
     return { ok: false, reason: 'invalid_target' };
   }
@@ -837,14 +1502,14 @@ export class PlayerApi {
     return false;
   }
 
-  private configureMovements(bot: Bot): MovementsInstance {
+  private configureMovements(bot: Bot, openDoors = true): MovementsInstance {
     const movements = new Movements(bot);
     movements.canDig = false;
     movements.allow1by1towers = false;
     movements.allowFreeMotion = false;
     movements.allowParkour = false;
     movements.allowSprinting = true;
-    movements.canOpenDoors = false;
+    movements.canOpenDoors = openDoors;
     movements.scafoldingBlocks = [];
     movements.maxDropDown = 3;
     const registry = bot.registry as unknown as { blocksByName?: Record<string, { id: number } | undefined> };
@@ -864,21 +1529,42 @@ export class PlayerApi {
     if (!resolved.ok) return this.failure(before, resolved.reason);
     const extraRange = asNumber(args.range);
     const range = Math.max(0, Math.min(8, extraRange ?? resolved.goalRange));
-    const isBlockHandle = typeof args.target === 'string' && args.target.startsWith('blk_');
-    if (!this.goalIsKnown(resolved.destination, resolved.entityVisible, isBlockHandle)) {
-      return this.failure(before, 'goal_not_observed', {
-        note: 'goto only accepts goals in the observed map or in the current view. Look toward the place first, or use a known waypoint.',
-      });
+    const openDoors = args.open_doors !== false;
+    const isBlockHandle = resolved.kind === 'block';
+    let followEntity: unknown = null;
+    if (resolved.entityHandle) {
+      await this.lookAtPoint(bot, resolved.lookPoint, ctx);
+      const visible = this.perception.resolveEntitySnapshot(resolved.entityHandle, true);
+      if (!visible) {
+        return this.failure(before, 'target_not_visible', { target: resolved.label });
+      }
+      followEntity = visible.entity;
+    }
+    if (!this.goalIsKnown(resolved.destination, Boolean(resolved.entityHandle), isBlockHandle)) {
+      // For a position or waypoint, turn toward it and refresh what we can see
+      // before saying it is unknown.
+      if (resolved.kind === 'position' || resolved.kind === 'waypoint') {
+        await this.lookAtPoint(bot, resolved.lookPoint, ctx);
+        this.perception.refresh(true);
+      }
+      if (!this.goalIsKnown(resolved.destination, Boolean(resolved.entityHandle), isBlockHandle)) {
+        return this.failure(before, 'goal_not_observed', {
+          note: 'goto only accepts goals in the observed map or in the current view. Look toward the place first, or use a known waypoint.',
+        });
+      }
     }
     const pf = (bot as Bot & { pathfinder?: { setMovements(m: MovementsInstance): void; goto(goal: unknown): Promise<void>; setGoal(goal: unknown): void; stop(): void; thinkTimeout: number; tickTimeout: number } }).pathfinder;
     if (!pf) return this.failure(before, 'pathfinder_unavailable');
     try {
-      const movements = this.configureMovements(bot);
+      const movements = this.configureMovements(bot, openDoors);
       pf.setMovements(movements);
       pf.thinkTimeout = 5000;
       pf.tickTimeout = 40;
       (pf as unknown as { searchRadius: number }).searchRadius = 48;
-      const goal = new goals.GoalNear(Math.floor(resolved.destination.x), Math.floor(resolved.destination.y), Math.floor(resolved.destination.z), range);
+      // Moving targets use GoalFollow so the path updates as they move.
+      const goal = followEntity
+        ? new goals.GoalFollow(followEntity as never, Math.max(0.8, range))
+        : new goals.GoalNear(Math.floor(resolved.destination.x), Math.floor(resolved.destination.y), Math.floor(resolved.destination.z), range);
       let aborted = false;
       const onAbort = (): void => {
         aborted = true;
@@ -904,17 +1590,46 @@ export class PlayerApi {
         }
       }
       const now = bot.entity.position;
-      const remaining = distance(now, resolved.destination);
+      const liveEntity = resolved.entityHandle ? this.perception.resolveEntitySnapshot(resolved.entityHandle, false) : null;
+      const goalPos: Vec3Like = liveEntity ? liveEntity.entity.position : resolved.destination;
+      const remaining = distance(now, goalPos);
+      const lookPoint: Vec3Like = liveEntity
+        ? {
+            x: liveEntity.entity.position.x,
+            y: liveEntity.entity.position.y + Math.max(0.3, Number((liveEntity.entity as BotEntity & { height?: number }).height ?? 1.8) * 0.6),
+            z: liveEntity.entity.position.z,
+          }
+        : resolved.lookPoint;
+      // Face the destination on arrival so the next action does not start blind.
+      if (distance(this.eyePosition(bot), lookPoint) > 0.75) {
+        await this.lookAtPoint(bot, lookPoint, ctx);
+      }
       return this.finish(before, true, null, {
         target: resolved.label,
         reached: remaining <= range + 2.0,
         remaining_blocks: round1(remaining),
+        ...(resolved.entityHandle ? { followed: true } : {}),
+        open_doors: openDoors,
       });
     } catch (error) {
       if (error instanceof Interrupt) throw error;
       const msg = errorMessage(error);
       if (/no path|noPath|timeout|timed out|stuck|goal was changed/i.test(msg)) {
-        return this.failure(before, 'no_path', { detail: msg, target: resolved.label });
+        const here = bot.entity.position;
+        const remaining = distance(here, resolved.destination);
+        return this.failure(before, 'no_path', {
+          detail: msg,
+          target: resolved.label,
+          remaining_blocks: round1(remaining),
+          search_radius: 48,
+          open_doors: openDoors,
+          note: resolved.entityHandle
+            ? 'The target may have moved out of reach or behind an obstacle.'
+            : 'No route was found from here to the goal. Try a closer visible spot, another observed handle, or a waypoint.',
+          ...(this.config.perception.mode !== 'strict'
+            ? { position: roundVec(here, 1), bot_position: roundVec(here, 1), goal_position: roundVec(resolved.destination, 1) }
+            : {}),
+        });
       }
       return this.failure(before, 'goto_failed', { detail: msg, target: resolved.label });
     }
@@ -932,8 +1647,12 @@ export class PlayerApi {
     const before = this.snapshot();
     const radius = asNumber(args.radius) ?? 8;
     if (radius <= 0 || radius > 16) return this.failure(before, 'invalid_radius', { min: 0.5, max: 16 });
+    if (this.freeInventorySlots(bot) === 0) {
+      return this.failure(before, 'inventory_full', { note: 'All 36 inventory slots are full. Store or drop items before collecting drops.' });
+    }
     let collected = 0;
     const attempted = new Set<string>();
+    const skipped: Array<{ handle: string; reason: string }> = [];
     try {
       for (let round = 0; round < 12; round += 1) {
         this.perception.refresh(true);
@@ -950,7 +1669,10 @@ export class PlayerApi {
         const invBefore = this.inventorySignature(bot);
         const go = await this.goto({ target: candidate.handle, range: 0.8 }, ctx);
         if (!go.ok) {
-          return this.failure(before, String(go.reason ?? 'no_path'), { collected, target: candidate.handle });
+          // Skip unreachable drops instead of failing the whole cleanup.
+          skipped.push({ handle: candidate.handle, reason: String(go.reason ?? 'goto_failed') });
+          this.perception.refresh(true);
+          continue;
         }
         for (let i = 0; i < 25; i += 1) {
           const stillThere = Boolean(bot.entities?.[rawId]);
@@ -963,8 +1685,17 @@ export class PlayerApi {
         }
         this.perception.refresh(true);
       }
-      const summary = collected === 0 ? 'No visible dropped items found nearby.' : `Collected ${collected} dropped item stack(s).`;
-      return this.finish(before, true, null, { collected, note: summary });
+      const summary = collected === 0 && skipped.length === 0
+        ? 'No visible dropped items found nearby.'
+        : collected === 0
+          ? `Could not reach ${skipped.length} dropped item stack(s).`
+          : `Collected ${collected} dropped item stack(s).${skipped.length > 0 ? ` Skipped ${skipped.length} unreachable drop(s).` : ''}`;
+      return this.finish(before, true, null, {
+        collected,
+        skipped: skipped.length,
+        ...(skipped.length > 0 ? { skipped_targets: skipped.slice(0, 5) } : {}),
+        note: summary,
+      });
     } catch (error) {
       if (error instanceof Interrupt) throw error;
       return this.failure(before, 'collect_failed', { detail: errorMessage(error), collected });
@@ -1042,7 +1773,14 @@ export class PlayerApi {
     if (purpose !== 'dig' && purpose !== 'weapon') return this.failure(before, 'invalid_purpose', { allowed: ['dig', 'weapon'] });
     if (purpose === 'dig' && !blockName) return this.failure(before, 'missing_arguments', { needed: ['block'] });
     const choice = this.chooseBestTool(bot, blockName, purpose);
-    if (!choice.item) return this.failure(before, choice.reason ?? 'no_suitable_tool', blockName ? { block: blockName } : {});
+    if (!choice.item) {
+      return this.failure(before, choice.reason ?? 'no_suitable_tool', {
+        ...(blockName ? { block: blockName } : {}),
+        note: purpose === 'weapon'
+          ? 'No sword or axe is in the inventory.'
+          : 'No suitable tool is in the inventory. Digging by hand may still work, but some blocks drop nothing without the right tool.',
+      });
+    }
     const held = bot.heldItem as BotItem | null;
     if (held && held.name === choice.item.name) {
       return this.finish(before, true, null, { equipped: choice.item.name, already_held: true });
@@ -1069,32 +1807,51 @@ export class PlayerApi {
     if (!itemData) return this.failure(before, 'unknown_item', { item: itemName });
     const count = asNumber(args.count) ?? 1;
     if (!Number.isInteger(count) || count < 1 || count > 256) return this.failure(before, 'invalid_count', { min: 1, max: 256 });
+    let tableUsed = false;
+    let times = 0;
+    let resultPerCraft = 1;
     try {
       let recipes = bot.recipesFor(itemData.id, null, count, null);
       let tableBlock: BotBlock | null = null;
-      let tableUsed = false;
       if (recipes.length === 0) {
         const allRecipes = bot.recipesAll(itemData.id, null, true);
         if (allRecipes.length === 0) return this.failure(before, 'no_recipe', { item: itemName });
-        const tables = this.perception.observed.findBlocks(this.perception.dimension(), bot.entity.position, this.config.limits.max_reach + 1, (n) => n === 'crafting_table', 16);
-        const eye = this.eyePosition(bot);
-        for (const table of tables) {
-          if (distance(eye, this.blockCenter(table)) > this.config.limits.max_reach + 0.01) continue;
-          if (!this.perception.isBlockVisibleNow(table)) continue;
-          const block = bot.blockAt(new Vec3(table.x, table.y, table.z));
-          if (block) {
-            tableBlock = block;
-            break;
+        const isTable = (name: string): boolean => name === 'crafting_table';
+        let table = this.findReachableBlock(bot, isTable);
+        if (!table) {
+          const target = this.nearestObservedBlock(bot, isTable);
+          if (!target) {
+            return this.failure(before, 'crafting_table_not_found', {
+              item: itemName,
+              note: 'No crafting table is in the observed map. Look around for one, then retry.',
+            });
           }
+          // Walk to the observed table when it is out of reach.
+          const walk = await this.goto({ target: target.handle, range: 2 }, ctx);
+          if (!walk.ok) {
+            return this.failure(before, String(walk.reason ?? 'goto_failed'), {
+              item: itemName,
+              target: target.handle,
+              ...(walk.detail ? { detail: walk.detail } : {}),
+              note: 'Could not walk to the observed crafting table.',
+            });
+          }
+          table = this.findReachableBlock(bot, isTable);
         }
-        if (!tableBlock) return this.failure(before, 'crafting_table_not_found', { item: itemName, note: 'This recipe needs a crafting table within reach that you have observed.' });
+        if (!table) {
+          return this.failure(before, 'crafting_table_not_found', {
+            item: itemName,
+            note: 'A crafting table is observed but not within reach with clear line of sight.',
+          });
+        }
+        tableBlock = table;
         recipes = bot.recipesFor(itemData.id, null, count, tableBlock);
         tableUsed = true;
-        if (recipes.length === 0) return this.failure(before, 'missing_ingredients', { item: itemName });
+        if (recipes.length === 0) return this.failure(before, 'missing_ingredients', { item: itemName, table_used: true });
       }
       const recipe = recipes[0];
-      const resultPerCraft = Number((recipe.result as { count?: number } | undefined)?.count ?? 1);
-      const times = Math.ceil(count / Math.max(1, resultPerCraft));
+      resultPerCraft = Number((recipe.result as { count?: number } | undefined)?.count ?? 1);
+      times = Math.ceil(count / Math.max(1, resultPerCraft));
       if (tableBlock) {
         await this.lookAtPoint(bot, this.blockCenter(tableBlock.position as Vec3Like), ctx);
         await this.humanizer.pause('action', ctx);
@@ -1112,9 +1869,68 @@ export class PlayerApi {
       if (error instanceof Interrupt) throw error;
       const msg = errorMessage(error);
       if (/missing ingredient/i.test(msg)) return this.failure(before, 'missing_ingredients', { item: itemName });
-      if (/timeout|timed out/i.test(msg)) return this.failure(before, 'craft_timeout', { item: itemName });
+      if (/timeout|timed out/i.test(msg)) {
+        // The client may time out after the server already finished the craft.
+        const after = this.snapshot();
+        const gained = (after?.inventory[itemName] ?? 0) - (before?.inventory[itemName] ?? 0);
+        if (gained >= count) {
+          return this.finish(before, true, null, {
+            item: itemName,
+            requested: count,
+            crafts: times,
+            expected_output: times * resultPerCraft,
+            crafted: gained,
+            table_used: tableUsed,
+            note: 'The client timed out, but the inventory shows the craft finished.',
+          });
+        }
+        if (gained > 0) {
+          return this.failure(before, 'craft_incomplete', {
+            item: itemName,
+            requested: count,
+            crafted: gained,
+            table_used: tableUsed,
+            note: 'The craft timed out after making part of the request. Check inventory() and craft the rest if needed.',
+          });
+        }
+        return this.failure(before, 'craft_timeout', { item: itemName, table_used: tableUsed });
+      }
       return this.failure(before, 'craft_failed', { detail: msg, item: itemName });
     }
+  }
+
+  private async recoverFurnaceLeftovers(
+    furnace: Awaited<ReturnType<Bot['openFurnace']>>,
+    ctx?: JobContext | null,
+  ): Promise<Record<string, number>> {
+    const recovered: Record<string, number> = {};
+    const add = (item: { name?: string; count?: number } | null | undefined): void => {
+      if (item?.name && item.count) recovered[item.name] = (recovered[item.name] ?? 0) + item.count;
+    };
+    try {
+      for (let i = 0; i < 6; i += 1) {
+        const out = furnace.outputItem() as BotItem | null;
+        if (!out || !out.name) break;
+        await raceAbort(withTimeout(Promise.resolve(furnace.takeOutput()), 5000, 'furnace_take_timeout'), ctx);
+        add(out);
+      }
+    } catch (error) {
+      if (error instanceof Interrupt) throw error;
+    }
+    for (const kind of ['input', 'fuel'] as const) {
+      try {
+        for (let i = 0; i < 6; i += 1) {
+          const item = (kind === 'input' ? furnace.inputItem() : furnace.fuelItem()) as BotItem | null;
+          if (!item || !item.name) break;
+          const take = kind === 'input' ? furnace.takeInput() : furnace.takeFuel();
+          await raceAbort(withTimeout(Promise.resolve(take), 5000, 'furnace_take_timeout'), ctx);
+          add(item);
+        }
+      } catch (error) {
+        if (error instanceof Interrupt) throw error;
+      }
+    }
+    return recovered;
   }
 
   private resolveSmeltRecipe(itemName: string): { input: string; output: string } | null {
@@ -1169,8 +1985,24 @@ export class PlayerApi {
     const fuelCount = Math.max(1, Math.ceil(count / (FUEL_UNITS[fuelName] ?? 1)));
     if ((inv[fuelName] ?? 0) < fuelCount) return this.failure(before, 'missing_fuel', { item: fuelName, needed: fuelCount, have: inv[fuelName] ?? 0 });
 
-    const furnaceBlock = this.nearestVisibleFurnace(bot, 'furnace');
-    if (!furnaceBlock) return this.failure(before, 'furnace_not_found', { note: 'A furnace must be observed and within reach.' });
+    const isFurnace = (name: string): boolean => name === 'furnace' || name === 'blast_furnace' || name === 'smoker';
+    let furnaceBlock = this.findReachableBlock(bot, isFurnace);
+    if (!furnaceBlock) {
+      const target = this.nearestObservedBlock(bot, isFurnace);
+      if (target) {
+        // Walk to the observed furnace when it is out of reach.
+        const walk = await this.goto({ target: target.handle, range: 2 }, ctx);
+        if (!walk.ok) {
+          return this.failure(before, String(walk.reason ?? 'goto_failed'), {
+            target: target.handle,
+            ...(walk.detail ? { detail: walk.detail } : {}),
+            note: 'Could not walk to the observed furnace.',
+          });
+        }
+        furnaceBlock = this.findReachableBlock(bot, isFurnace);
+      }
+    }
+    if (!furnaceBlock) return this.failure(before, 'furnace_not_found', { note: 'No furnace is within reach with clear line of sight. Look around for one, then retry.' });
     let furnace: Awaited<ReturnType<Bot['openFurnace']>> | null = null;
     try {
       await this.lookAtPoint(bot, this.blockCenter(furnaceBlock.position as Vec3Like), ctx);
@@ -1192,14 +2024,12 @@ export class PlayerApi {
       const timeoutMs = Math.max(8000, count * 10000 + 4000);
       const deadline = Date.now() + timeoutMs;
       let collected = 0;
-      let lastCollectedAt = Date.now();
       while (collected < count && Date.now() < deadline) {
         throwIfInterrupted(ctx);
         const out = furnace.outputItem() as BotItem | null;
         if (out && out.count > 0) {
           const taken = await raceAbort(furnace.takeOutput(), ctx);
           collected += (taken as BotItem | undefined)?.count ?? out.count;
-          lastCollectedAt = Date.now();
           await delay(150, ctx);
           continue;
         }
@@ -1207,7 +2037,7 @@ export class PlayerApi {
         await delay(250, ctx);
       }
       const ok = collected >= count;
-      const extra: Record<string, unknown> = {
+      const baseExtra: Record<string, unknown> = {
         input: recipe.input,
         output: recipe.output,
         requested: count,
@@ -1216,12 +2046,17 @@ export class PlayerApi {
         fuel_used: fuelCount,
       };
       if (!ok) {
-        if (bot.currentWindow !== furnace) return this.failure(before, 'furnace_closed', { ...extra, collected, note: 'Furnace window closed before smelting finished.' });
-        if (Date.now() - lastCollectedAt > 0 && Date.now() >= deadline) {
+        if (bot.currentWindow !== furnace) return this.failure(before, 'furnace_closed', { ...baseExtra, note: 'Furnace window closed before smelting finished.' });
+        // Recover any partial output and leftover input/fuel before closing.
+        const recovered = await this.recoverFurnaceLeftovers(furnace, ctx);
+        const extra = Object.keys(recovered).length > 0 ? { ...baseExtra, leftovers_recovered: recovered } : baseExtra;
+        if (Date.now() >= deadline) {
           return this.failure(before, 'smelt_timeout', { ...extra, detail: 'Timed out waiting for furnace output.' });
         }
         return this.failure(before, 'smelt_incomplete', extra);
       }
+      const recovered = await this.recoverFurnaceLeftovers(furnace, ctx);
+      const extra = Object.keys(recovered).length > 0 ? { ...baseExtra, leftovers_recovered: recovered } : baseExtra;
       return this.finish(before, true, null, extra);
     } catch (error) {
       if (error instanceof Interrupt) throw error;
@@ -1257,7 +2092,9 @@ export class PlayerApi {
       if (!block || !block.name.endsWith('_bed')) return this.failure(before, 'not_a_bed', { block: block?.name ?? null });
       const dist = distance(this.eyePosition(bot), this.blockCenter(resolved.pos));
       if (dist > this.config.limits.max_reach + 0.01) return this.failure(before, 'out_of_reach', { distance: round1(dist), max: this.config.limits.max_reach });
-      if (!this.perception.isBlockVisibleNow(resolved.pos)) return this.failure(before, 'not_visible');
+      if (!this.perception.hasLineOfSightToBlock(resolved.pos)) {
+        return this.failure(before, 'not_visible', { note: 'Line of sight to the bed is blocked.' });
+      }
       bedPos = resolved.pos;
       bedBlock = block;
     } else {
@@ -1266,7 +2103,7 @@ export class PlayerApi {
       for (const bed of beds) {
         const dist = distance(eye, this.blockCenter(bed));
         if (dist > this.config.limits.max_reach + 0.01) continue;
-        if (!this.perception.isBlockVisibleNow(bed)) continue;
+        if (!this.perception.hasLineOfSightToBlock(bed)) continue;
         const block = bot.blockAt(new Vec3(bed.x, bed.y, bed.z));
         if (block) {
           bedPos = { x: bed.x, y: bed.y, z: bed.z };
@@ -1274,7 +2111,7 @@ export class PlayerApi {
           break;
         }
       }
-      if (!bedPos || !bedBlock) return this.failure(before, 'bed_not_found', { note: 'A bed must be observed, visible and within reach.' });
+      if (!bedPos || !bedBlock) return this.failure(before, 'bed_not_found', { note: 'A bed must be within reach and in line of sight.' });
     }
     try {
       await this.lookAtPoint(bot, this.blockCenter(bedPos), ctx);
@@ -1374,6 +2211,13 @@ export class PlayerApi {
   async invoke(method: ApiMethod | string, rawArgs: unknown, ctx?: JobContext | null): Promise<Record<string, unknown>> {
     throwIfInterrupted(ctx);
     const args = asRecord(rawArgs);
+    if (LOCKED_METHODS.has(String(method))) {
+      return this.withActionLock(() => this.dispatch(method, args, ctx), ctx);
+    }
+    return this.dispatch(method, args, ctx);
+  }
+
+  private async dispatch(method: ApiMethod | string, args: Args, ctx?: JobContext | null): Promise<Record<string, unknown>> {
     switch (method) {
       case 'move': return this.move(args, ctx);
       case 'look': return this.look(args, ctx);
@@ -1386,6 +2230,8 @@ export class PlayerApi {
       case 'openContainer': return this.openContainer(args, ctx);
       case 'windowClick': return this.windowClick(args, ctx);
       case 'closeContainer': return this.closeContainer(args, ctx);
+      case 'takeFromContainer': return this.takeFromContainer(args, ctx);
+      case 'putToContainer': return this.putToContainer(args, ctx);
       case 'wait': return this.wait(args, ctx);
       case 'goto': return this.goto(args, ctx);
       case 'collectDrops': return this.collectDrops(args, ctx);
@@ -1395,9 +2241,9 @@ export class PlayerApi {
       case 'smelt': return this.smelt(args, ctx);
       case 'sleep': return this.sleep(args, ctx);
       case 'status': return this.status();
-      case 'lookAround': return this.lookAround();
+      case 'lookAround': return this.lookAround(ctx);
       case 'scan': return this.scan(String(args.name ?? ''), asNumber(args.radius) ?? undefined);
-      case 'inspect': return this.inspect(args.target as string | Vec3Like);
+      case 'inspect': return this.inspect(args.target as string | Vec3Like, ctx);
       case 'recall': return this.recall(String(args.query ?? ''));
       case 'inventory': return this.inventory();
       case 'memory.getWaypoint': return this.memoryGetWaypoint(args);

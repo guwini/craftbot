@@ -319,7 +319,7 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   add({
     name: 'look_around',
     title: 'Look around',
-    description: 'Compact egocentric summary of what is currently visible: nearby blocks (count, nearest distance/direction) and entities with opaque handles. Refreshes the observed map from the current field of view and line of sight.',
+    description: 'Compact egocentric summary of a full 360-degree look sweep: nearby blocks (count, nearest distance/direction) and entities with opaque handles. Turns through a full circle, refreshes the observed map in every direction, then returns to the original view.',
     schema: {},
     handler: async () => runtime.api.invoke('lookAround', {}),
   });
@@ -336,7 +336,7 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   add({
     name: 'inspect',
     title: 'Inspect a block or entity',
-    description: 'Inspect a block handle (blk_*) or entity handle (mob_*), or a position. A block is returned only if it is in the observed map or currently visible; entities only expose handles and last-sighting info.',
+    description: 'Inspect a block handle (blk_*) or entity handle (mob_*), or a position. If the target is not in view or not observed yet, turns toward it, refreshes the view, and checks again. Entities expose handles and last-sighting info.',
     schema: {
       target: z.any().describe('Opaque handle (blk_* or mob_*) or {x,y,z} position'),
     },
@@ -449,19 +449,20 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('move', 'move', 'Move controls', 'Hold movement controls for a short duration (human-paced). Args: forward/strafe (-1..1), jump, sprint, sneak, duration_ms (50..10000). Returns {ok, reason, state_delta}.', {
     forward: z.number().optional(), strafe: z.number().optional(), jump: z.boolean().optional(), sprint: z.boolean().optional(), sneak: z.boolean().optional(), duration_ms: z.number().optional(),
   });
-  actionDef('look', 'look', 'Look at target or angles', 'Smoothly turn toward a target (block/entity handle or {x,y,z}) or to yaw_deg/pitch_deg. Limited angular speed and reaction delay apply. Returns state_delta.', {
+  actionDef('look', 'look', 'Look at target or angles', 'Smoothly turn toward a target (block/entity handle or {x,y,z}) or to yaw_deg/pitch_deg (Minecraft angles: yaw 0 faces south, yaw 90 faces west, pitch positive looks down). Limited angular speed and reaction delay apply. Returns state_delta.', {
     target: z.any().optional(), yaw_deg: z.number().optional(), pitch_deg: z.number().optional(),
   });
-  actionDef('dig', 'dig', 'Dig a block', 'Dig a block within reach that is currently visible. Server enforces dig time. Returns {ok, reason, state_delta}.', {
+  actionDef('dig', 'dig', 'Dig a block', 'Dig a block within reach and line of sight. Turns toward the block, mines the visible face, equips the best available tool, and picks up nearby drops by default (pass collect=false to skip). Server enforces dig time. Returns {ok, reason, state_delta}.', {
     target: z.any().describe('Block handle (blk_*) or {x,y,z}'),
+    collect: z.boolean().optional().describe('Pick up nearby drops after digging (default true)'),
   });
-  actionDef('place', 'place', 'Place held block', 'Place the held block against a visible block face within reach. Args: target (handle or position), face (top|bottom|north|south|east|west).', {
-    target: z.any(), face: z.string().optional(),
+  actionDef('place', 'place', 'Place a block', 'Place a block against a block face within reach. Picks a free, visible face automatically (prefers face when given), equips item by name when provided, turns toward the face, and verifies the block appeared. Args: target (handle or position), face? (top|bottom|north|south|east|west), item? (item name to equip).', {
+    target: z.any(), face: z.string().optional(), item: z.string().optional(),
   });
-  actionDef('use_item', 'useItem', 'Use held item', 'Use the held item or off-hand item (activate then deactivate), e.g. eat, shield, bonemeal. Args: offhand?', {
-    offhand: z.boolean().optional(),
+  actionDef('use_item', 'useItem', 'Use an item', 'Use the held item or off-hand item (activate then deactivate), e.g. eat, shield, bonemeal. Equips item by name first when provided. Args: offhand?, item?.', {
+    offhand: z.boolean().optional(), item: z.string().optional(),
   });
-  actionDef('attack', 'attack', 'Attack entity', 'Attack a visible entity within entity reach by opaque handle (mob_*). Human attack cooldown applies.', {
+  actionDef('attack', 'attack', 'Attack entity', 'Attack an entity within entity reach by opaque handle (mob_*). Turns toward the target automatically, retries the last sighting when the target is remembered but not in view, and equips the best weapon if available. The target must be in line of sight. Human attack cooldown applies.', {
     handle: z.string(),
   });
   actionDef('select_hotbar', 'selectHotbar', 'Select hotbar slot', 'Select hotbar slot 1..9.', {
@@ -473,17 +474,23 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('wait', 'wait', 'Wait', 'Wait in-game for a duration in milliseconds (interruptible; capped by limits.max_wait_ms).', {
     ms: z.number(),
   });
-  actionDef('open_container', 'openContainer', 'Open container', 'Open a visible container block within reach (chest, barrel, furnace, shulker box, etc.). Returns slots and remembers last-seen contents.', {
+  actionDef('open_container', 'openContainer', 'Open container', 'Open a container block within reach (chest, barrel, furnace, shulker box, etc.). Turns toward it automatically. Returns slots and remembers last-seen contents.', {
     target: z.any(),
   });
   actionDef('window_click', 'windowClick', 'Click container slot', 'Click a slot in the open container window. Args: slot (0-based), button (0 left, 1 right), mode (0 normal, 1 shift-click).', {
     slot: z.number(), button: z.number().optional(), mode: z.number().optional(),
   });
   actionDef('close_container', 'closeContainer', 'Close container', 'Close the currently open container window and remember its contents.', {});
-  actionDef('goto', 'goto', 'Walk to target', 'Pathfinder built-in tuned to avoid lava and big drops. Target must be a block/entity handle, a waypoint name, or a position that is in the observed map or current view. Returns {ok, reason, state_delta}.', {
-    target: z.any(), range: z.number().optional(),
+  actionDef('container_take', 'takeFromContainer', 'Take items from container', 'Shift-click items from the open container into the inventory (whole stacks). Opens target first when no window is open. Args: target? (handle or position), item? (name, default any), count? (stop after at least this many items).', {
+    target: z.any().optional(), item: z.string().optional(), count: z.number().optional(),
   });
-  actionDef('collect_drops', 'collectDrops', 'Collect nearby drops', 'Walk to and pick up visible dropped items within radius.', {
+  actionDef('container_put', 'putToContainer', 'Put items into container', 'Shift-click items from the inventory into the open container (whole stacks). Opens target first when no window is open. Args: target?, item (name), count? (stop after at least this many items).', {
+    target: z.any().optional(), item: z.string(), count: z.number().optional(),
+  });
+  actionDef('goto', 'goto', 'Walk to target', 'Pathfinder built-in tuned to avoid lava and big drops. Opens doors by default (open_doors=false to disable). Target must be a block/entity handle, a waypoint name, or a position that is in the observed map or can be seen after turning toward it. Follows moving entities and turns toward the target before walking and on arrival. Returns {ok, reason, state_delta}.', {
+    target: z.any(), range: z.number().optional(), open_doors: z.boolean().optional(),
+  });
+  actionDef('collect_drops', 'collectDrops', 'Collect nearby drops', 'Walk to and pick up visible dropped items within radius. Skips drops it cannot reach and stops early when the inventory is full.', {
     radius: z.number().optional(),
   });
   actionDef('eat', 'eat', 'Eat food', 'Eat best available food (or a specific item) when hunger is below full.', {
@@ -492,13 +499,13 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('equip_best_tool', 'equipBestTool', 'Equip best tool', 'Equip the best hotbar/inventory tool for a block (purpose=dig, block name) or best weapon (purpose=weapon).', {
     block: z.string().optional(), purpose: z.string().optional(),
   });
-  actionDef('craft', 'craft', 'Craft item', 'Craft an item by name using inventory and a visible crafting table within reach if needed. Args: item, count.', {
+  actionDef('craft', 'craft', 'Craft item', 'Craft an item by name using inventory, or walk to an observed crafting table when the recipe needs one (turns toward the table automatically). Checks the inventory when a craft times out. Args: item, count.', {
     item: z.string(), count: z.number().optional(),
   });
-  actionDef('smelt', 'smelt', 'Smelt in furnace', 'Smelt/cook an item in a visible, empty furnace within reach; selects fuel from inventory. Args: item, count, fuel?.', {
+  actionDef('smelt', 'smelt', 'Smelt in furnace', 'Smelt/cook an item in an empty furnace, walking to an observed one when it is out of reach (turns toward it automatically); selects fuel from inventory and recovers leftover output, input, and fuel afterward. Args: item, count, fuel?.', {
     item: z.string(), count: z.number().optional(), fuel: z.string().optional(),
   });
-  actionDef('sleep', 'sleep', 'Sleep in bed', 'Sleep in a visible bed within reach at night or during thunder. Args: target?.', {
+  actionDef('sleep', 'sleep', 'Sleep in bed', 'Sleep in a bed within reach and line of sight at night or during thunder. Turns toward the bed automatically. Args: target?.', {
     target: z.any().optional(),
   });
 

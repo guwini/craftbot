@@ -144,6 +144,8 @@ export const TOOL_ROLES: Record<string, 'player' | 'curator' | 'all'> = {
   open_container: 'player',
   window_click: 'player',
   close_container: 'player',
+  container_take: 'player',
+  container_put: 'player',
   wait: 'player',
   goto: 'player',
   collect_drops: 'player',

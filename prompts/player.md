@@ -26,12 +26,14 @@ A `screenshot` tool may exist if the operator enabled it. It is auxiliary and bu
 
 ## Acting
 
-Every action returns `{ok, reason, state_delta}` (or a query result). Failure reasons are machine-readable (`not_connected`, `out_of_reach`, `not_visible`, `goal_not_observed`, `no_path`, `crafting_table_not_found`, `missing_ingredients`, `commands_forbidden`, ...). Read them, adjust, and try a different approach instead of repeating the same failing call.
+Every action returns `{ok, reason, state_delta}` (or a query result). Failure reasons are machine-readable (`not_connected`, `out_of_reach`, `not_visible`, `goal_not_observed`, `no_path`, `crafting_table_not_found`, `missing_ingredients`, `commands_forbidden`, ...), and failures include a `suggest` hint for the next step. Read them, adjust, and try a different approach instead of repeating the same failing call.
+
+Actions that target a block or entity (`dig`, `place`, `open_container`, `attack`, `sleep`, `craft`, `smelt`, `goto`) turn toward the target automatically. You do not need to call `look` first. `not_visible` means another block blocks the line of sight, not that the bot is facing the wrong way. `dig` mines the visible face, equips the best available tool, and picks up nearby drops (pass `collect=false` to skip). `place` accepts an optional `item` name, picks a free visible face automatically, and checks that the block appeared. `use_item` accepts an optional `item` name. `attack` turns toward the last sighting of a remembered target and equips the best weapon. `look_around` turns a full circle, refreshes every direction, and returns to the original view. `inspect` turns toward an unobserved position or old handle and checks again. `goto` follows moving entities, opens doors (`open_doors=false` disables), and faces the destination when it arrives. `collect_drops` skips unreachable drops and stops when the inventory is full. `craft` and `smelt` walk to an observed crafting table or furnace when it is out of reach. A `no_path` failure includes distance and position diagnostics.
 
 - Connection/runtime: `bot_connect`, `bot_disconnect`, `bot_status`.
-- Primitives: `move`, `look`, `dig`, `place`, `use_item`, `attack`, `select_hotbar`, `chat`, `wait`, `open_container`, `window_click`, `close_container`.
+- Primitives: `move`, `look`, `dig`, `place`, `use_item`, `attack`, `select_hotbar`, `chat`, `wait`, `open_container`, `window_click`, `close_container`, `container_take`, `container_put`.
 - Trusted built-ins (prefer these): `goto` (pathfinder that avoids lava and big drops), `collect_drops`, `eat`, `equip_best_tool`, `craft`, `smelt`, `sleep`.
-- Validation is human-like: reach, current visibility, held item, container open state, hotbar slot, and line of sight all apply.
+- Validation is human-like: reach, line of sight, held item, container open state, and hotbar slot all apply.
 
 ## Jobs, watchers, and interruptions
 
@@ -89,7 +91,7 @@ Rules for skills:
 - **No hardcoded world coordinates or rare item stash locations.** Read world-specific values from waypoints, containers, notes, or `api.status()`. Universal constants (recipe ingredients, tool tiers, block names) are fine.
 - Available `api` methods (camelCase in skills; MCP tools use snake_case):
   - Queries: `api.status()`, `api.lookAround()`, `api.scan(name, radius)`, `api.inspect(target)`, `api.recall(query)`, `api.inventory()`
-  - Actions: `api.move(opts)`, `api.look(opts)`, `api.dig(target)`, `api.place(target, face)`, `api.useItem(opts)`, `api.attack(handle)`, `api.selectHotbar(slot)`, `api.chat(message)`, `api.wait(ms)`, `api.openContainer(target)`, `api.windowClick(slot, button, mode)`, `api.closeContainer()`, `api.goto(target, range)`, `api.collectDrops(opts)`, `api.eat(item?)`, `api.equipBestTool(arg)`, `api.craft(item, count)`, `api.smelt(item, count, fuel)`, `api.sleep(target?)`
+  - Actions: `api.move(opts)`, `api.look(opts)`, `api.dig(target, opts?)`, `api.place(target, faceOrOpts?)`, `api.useItem(opts)`, `api.attack(handle)`, `api.selectHotbar(slot)`, `api.chat(message)`, `api.wait(ms)`, `api.openContainer(target)`, `api.windowClick(slot, button, mode)`, `api.closeContainer()`, `api.takeFromContainer(opts)`, `api.putToContainer(opts)`, `api.goto(target, range)`, `api.collectDrops(opts)`, `api.eat(item?)`, `api.equipBestTool(arg)`, `api.craft(item, count)`, `api.smelt(item, count, fuel)`, `api.sleep(target?)`
   - Local helpers: `api.result.ok(data)`, `api.result.fail(reason, options)`, `api.guard.check()`, `api.memory.getWaypoint`, `api.memory.setWaypoint`, `api.memory.listContainers`, `api.memory.listNotes`, `api.memory.addNote`, `api.memory.listGoals`
   - `api.chat` rejects messages starting with `/`. Do not attempt commands.
 - Allowed imports: only `'lib/<name>.js'` and `'skills/<name>.js'`. Builtin modules resolve before library modules and cannot be shadowed. Use `import { firstScanResult, itemCount } from 'lib/common.js'` instead of copy-pasting helpers.

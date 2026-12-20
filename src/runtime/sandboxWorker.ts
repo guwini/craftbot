@@ -104,8 +104,15 @@ function makeSkillBootstrap(): string {
   api.inventory = () => rpc('inventory', {});
   api.move = (options) => rpc('move', asArgs(options));
   api.look = (options) => rpc('look', asArgs(options));
-  api.dig = (target) => rpc('dig', { target });
-  api.place = (target, face) => rpc('place', { target, face: face || 'top' });
+  api.dig = (target, options) => {
+    if (target && typeof target === 'object' && !Array.isArray(target) && ('target' in target || 'collect' in target)) return rpc('dig', asArgs(target));
+    return rpc('dig', { target, ...(options && typeof options === 'object' && !Array.isArray(options) ? asArgs(options) : {}) });
+  };
+  api.place = (target, face) => {
+    if (target && typeof target === 'object' && !Array.isArray(target) && 'target' in target) return rpc('place', asArgs(target));
+    if (face && typeof face === 'object' && !Array.isArray(face)) return rpc('place', { target, ...asArgs(face) });
+    return rpc('place', { target, ...(face !== undefined && face !== null ? { face } : {}) });
+  };
   api.useItem = (options) => rpc('useItem', asArgs(options));
   api.attack = (handle) => rpc('attack', { handle: String(handle ?? '') });
   api.selectHotbar = (slot) => rpc('selectHotbar', { slot });
@@ -116,6 +123,8 @@ function makeSkillBootstrap(): string {
     return rpc('windowClick', { slot, button: button === undefined ? 0 : button, mode: mode === undefined ? 0 : mode });
   };
   api.closeContainer = () => rpc('closeContainer', {});
+  api.takeFromContainer = (options) => rpc('takeFromContainer', typeof options === 'string' ? { item: options } : asArgs(options));
+  api.putToContainer = (options) => rpc('putToContainer', typeof options === 'string' ? { item: options } : asArgs(options));
   api.wait = (ms) => rpc('wait', { ms });
   api.goto = (target, range) => rpc('goto', { target, ...(range !== undefined ? { range } : {}) });
   api.collectDrops = (options) => rpc('collectDrops', asArgs(options));
@@ -191,8 +200,15 @@ function makeTestBootstrap(): string {
   api.inventory = () => Promise.resolve(syncCall('inventory', {}));
   api.move = (options) => Promise.resolve(syncCall('move', asArgs(options)));
   api.look = (options) => Promise.resolve(syncCall('look', asArgs(options)));
-  api.dig = (target) => Promise.resolve(syncCall('dig', { target }));
-  api.place = (target, face) => Promise.resolve(syncCall('place', { target, face: face || 'top' }));
+  api.dig = (target, options) => {
+    if (target && typeof target === 'object' && !Array.isArray(target) && ('target' in target || 'collect' in target)) return Promise.resolve(syncCall('dig', asArgs(target)));
+    return Promise.resolve(syncCall('dig', { target, ...(options && typeof options === 'object' && !Array.isArray(options) ? asArgs(options) : {}) }));
+  };
+  api.place = (target, face) => {
+    if (target && typeof target === 'object' && !Array.isArray(target) && 'target' in target) return Promise.resolve(syncCall('place', asArgs(target)));
+    if (face && typeof face === 'object' && !Array.isArray(face)) return Promise.resolve(syncCall('place', { target, ...asArgs(face) }));
+    return Promise.resolve(syncCall('place', { target, ...(face !== undefined && face !== null ? { face } : {}) }));
+  };
   api.useItem = (options) => Promise.resolve(syncCall('useItem', asArgs(options)));
   api.attack = (handle) => Promise.resolve(syncCall('attack', { handle: String(handle ?? '') }));
   api.selectHotbar = (slot) => Promise.resolve(syncCall('selectHotbar', { slot }));
@@ -203,6 +219,8 @@ function makeTestBootstrap(): string {
     return Promise.resolve(syncCall('windowClick', { slot, button: button === undefined ? 0 : button, mode: mode === undefined ? 0 : mode }));
   };
   api.closeContainer = () => Promise.resolve(syncCall('closeContainer', {}));
+  api.takeFromContainer = (options) => Promise.resolve(syncCall('takeFromContainer', typeof options === 'string' ? { item: options } : asArgs(options)));
+  api.putToContainer = (options) => Promise.resolve(syncCall('putToContainer', typeof options === 'string' ? { item: options } : asArgs(options)));
   api.wait = (ms) => Promise.resolve(syncCall('wait', { ms }));
   api.goto = (target, range) => Promise.resolve(syncCall('goto', { target, ...(range !== undefined ? { range } : {}) }));
   api.collectDrops = (options) => Promise.resolve(syncCall('collectDrops', asArgs(options)));

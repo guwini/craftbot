@@ -14,6 +14,8 @@ export const ACTION_API_METHODS = [
   'openContainer',
   'windowClick',
   'closeContainer',
+  'takeFromContainer',
+  'putToContainer',
   'wait',
   'goto',
   'collectDrops',
