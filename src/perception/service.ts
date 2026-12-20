@@ -55,6 +55,7 @@ interface CachedBlockInfo {
 
 interface LastSweep {
   key: string;
+  at: number;
   blocks: ObservedBlockInput[];
   entities: ObservedEntity[];
   stepCount: number;
@@ -62,6 +63,11 @@ interface LastSweep {
   visited: number;
   signature: string;
 }
+
+/** Blocks older than this are marked stale in scan and inspect results. */
+const STALE_BLOCK_SECONDS = 60;
+/** A look-around sweep at the same block cell is reused for this long. */
+const SWEEP_CACHE_MS = 60000;
 
 export interface ActionResultBase {
   ok: boolean;
@@ -793,7 +799,7 @@ export class PerceptionService {
 
   // ---------- Scene queries ----------
 
-  async lookAround(options: { restore_view?: boolean } = {}, ctx?: JobContext | null): Promise<Record<string, unknown>> {
+  async lookAround(options: { restore_view?: boolean; refresh?: boolean } = {}, ctx?: JobContext | null): Promise<Record<string, unknown>> {
     this.refresh(false);
     const bot = this.getBot();
     const pose = this.pose();
@@ -801,9 +807,11 @@ export class PerceptionService {
     const dimension = this.dimension();
     this.syncBlockCacheDimension(dimension);
     const feetStart = bot.entity.position;
-    const cacheKey = `${dimension}:${Math.round(feetStart.x * 4)}:${Math.round(feetStart.y * 4)}:${Math.round(feetStart.z * 4)}`;
+    // Cache per block cell so small steps do not force another full spin.
+    const cacheKey = `${dimension}:${Math.floor(feetStart.x)}:${Math.floor(feetStart.y)}:${Math.floor(feetStart.z)}`;
     const restoreView = options.restore_view === true;
-    if (this.lastSweep && this.lastSweep.key === cacheKey) {
+    const forceRefresh = options.refresh === true;
+    if (!forceRefresh && this.lastSweep && this.lastSweep.key === cacheKey && Date.now() - this.lastSweep.at <= SWEEP_CACHE_MS) {
       const sweep = this.lastSweep;
       const built = this.buildLookAroundResult(sweep.blocks, sweep.entities, bot, pose, sweep.stepCount, sweep.truncated, sweep.visited);
       const repeat = this.repeatNote('lookAround', built.signature);
@@ -858,6 +866,7 @@ export class PerceptionService {
     };
     this.lastSweep = {
       key: cacheKey,
+      at: Date.now(),
       blocks: blocksSeen,
       entities: entitiesSeen,
       stepCount,
@@ -904,6 +913,7 @@ export class PerceptionService {
       up: rel.up,
       confidence: entry.confidence,
       last_seen_ago_s: entry.last_seen_ago_s,
+      stale: entry.last_seen_ago_s > STALE_BLOCK_SECONDS,
       ...(this.mode !== 'strict' ? { position: { x: entry.x, y: entry.y, z: entry.z } } : {}),
     };
   }
@@ -1086,6 +1096,7 @@ export class PerceptionService {
       up: rel.up,
       confidence: observed.confidence,
       last_seen_ago_s: observed.last_seen_ago_s,
+      stale: observed.last_seen_ago_s > STALE_BLOCK_SECONDS,
       ...(this.mode !== 'strict' ? { position: pos } : {}),
     };
   }

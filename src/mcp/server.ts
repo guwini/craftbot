@@ -319,16 +319,17 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   add({
     name: 'look_around',
     title: 'Look around',
-    description: 'Compact egocentric summary of a full 360-degree look sweep: nearby blocks (count, nearest distance/direction), entities with opaque handles, and footing cues. Turns through a full circle at a human pace in one reaction pause, refreshes the observed map in every direction, and ends facing the last sweep direction. Repeating it at the same spot returns the cached sweep with no_change=true and cached=true. Use restore_view=true to turn back to the starting view.',
+    description: 'Compact egocentric summary of a full 360-degree look sweep: nearby blocks (count, nearest distance/direction), entities with opaque handles, and footing cues. Turns through a full circle at a human pace in one reaction pause, refreshes the observed map in every direction, and ends facing the last sweep direction. Repeating it in the same block cell within 60 seconds returns the cached sweep with no_change=true and cached=true without turning again; pass refresh=true to force a new sweep. Use restore_view=true to turn back to the starting view.',
     schema: {
       restore_view: z.boolean().optional().describe('Turn back to the starting view after the sweep (default false; ends facing the last direction)'),
+      refresh: z.boolean().optional().describe('Ignore the cached sweep and turn a full circle again (default false)'),
     },
-    handler: async (args) => runtime.api.invoke('lookAround', { ...(args.restore_view === true ? { restore_view: true } : {}) }),
+    handler: async (args) => runtime.api.invoke('lookAround', { ...(args.restore_view === true ? { restore_view: true } : {}), ...(args.refresh === true ? { refresh: true } : {}) }),
   });
   add({
     name: 'scan',
     title: 'Scan observed map',
-    description: 'Find blocks matching a name in the OBSERVED map within radius (never raw chunks). Look in a direction first to observe it. Returns up to 5 opaque block handles by default (set limit for more); truncated=true means more may exist.',
+    description: 'Find blocks matching a name in the OBSERVED map within radius (never raw chunks). Look in a direction first to observe it. Returns up to 5 opaque block handles by default (set limit for more); truncated=true means more may exist. Entries with stale=true were last seen more than 60 seconds ago; inspect or look before walking to them.',
     schema: {
       name: z.string().describe('Block name or shorthand such as oak_log, iron_ore, log, ore, chest'),
       radius: z.number().optional().describe('Search radius in blocks (max from config limits.max_scan_radius)'),
@@ -456,7 +457,7 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('look', 'look', 'Look at target or angles', 'Smoothly turn toward a target (block/entity handle or {x,y,z}) or to yaw_deg/pitch_deg (Minecraft angles: yaw 0 faces south, yaw 90 faces west, pitch positive looks down). Limited angular speed and reaction delay apply. Returns state_delta.', {
     target: z.any().optional(), yaw_deg: z.number().optional(), pitch_deg: z.number().optional(),
   });
-  actionDef('dig', 'dig', 'Dig a block', 'Dig a block within reach and line of sight. If the block is out of reach, walks closer first (goto range 1) and retries; the result includes approach and walked_closer. Turns toward the block, mines the visible face, equips the best available tool, and picks up nearby drops by default (pass collect=false to skip). Server enforces dig time. Returns {ok, reason, state_delta, here}.', {
+  actionDef('dig', 'dig', 'Dig a block', 'Dig a block within reach and line of sight. If the block is out of reach or its line of sight is blocked, walks to a spot with reach and line of sight first (goto range 1) and retries; the result includes approach and walked_closer. Turns toward the block, mines the visible face, equips the best available tool, then looks down at the block base and picks up nearby drops with the pathfinder by default (pass collect=false to skip). If a drop is still on the ground, collect_note explains why. Server enforces dig time. Returns {ok, reason, state_delta, here}.', {
     target: z.any().describe('Block handle (blk_*) or {x,y,z}'),
     collect: z.boolean().optional().describe('Pick up nearby drops after digging (default true)'),
   });
@@ -491,10 +492,10 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('container_put', 'putToContainer', 'Put items into container', 'Shift-click items from the inventory into the open container (whole stacks). Opens target first when no window is open. Args: target?, item (name), count? (stop after at least this many items).', {
     target: z.any().optional(), item: z.string(), count: z.number().optional(),
   });
-  actionDef('goto', 'goto', 'Walk to target', 'Pathfinder built-in tuned to avoid lava and big drops. Opens doors by default (open_doors=false to disable). Target must be a block/entity handle, a waypoint name, or a position that is in the observed map or can be seen after turning toward it. Follows moving entities and turns toward the target before walking and on arrival. For blocks, reached=true means within range; in_dig_reach=true means the block can be dug from here even if reached=false (within_requested_range says which). Allows a couple of stuck re-plans before failing. Returns {ok, reason, state_delta, here}.', {
+  actionDef('goto', 'goto', 'Walk to target', 'Pathfinder built-in tuned to avoid lava and big drops. Opens doors by default (open_doors=false to disable). Target must be a block/entity handle, a waypoint name, or a position that is in the observed map or can be seen after turning toward it. Follows moving entities and turns toward the target before walking and on arrival. For a block, walks to a walkable spot with line of sight and reach; tables, containers, and beds first try to stand next to the block. reached=true means within range; in_dig_reach=true means the block can be dug from here even if reached=false (within_requested_range says which). A block above you may need pillar_up. Allows a couple of stuck re-plans before failing. Returns {ok, reason, state_delta, here}.', {
     target: z.any(), range: z.number().optional(), open_doors: z.boolean().optional(),
   });
-  actionDef('collect_drops', 'collectDrops', 'Collect nearby drops', 'Walk to and pick up visible dropped items within radius. Skips drops it cannot reach and stops early when the inventory is full.', {
+  actionDef('collect_drops', 'collectDrops', 'Collect nearby drops', 'Pick up dropped items within radius. Uses the pathfinder to walk around obstacles to a standing spot near each drop (not just a straight line), waits for pickup, and has a per-drop timeout. Skips drops it cannot reach and stops early when the inventory is full. Returns collected, skipped, skipped_targets, and a note.', {
     radius: z.number().optional(),
   });
   actionDef('eat', 'eat', 'Eat food', 'Eat best available food (or a specific item) when hunger is below full.', {
@@ -503,8 +504,11 @@ export function createMcpServer(runtime: CraftbotRuntime): McpServer {
   actionDef('equip_best_tool', 'equipBestTool', 'Equip best tool', 'Equip the best hotbar/inventory tool for a block (purpose=dig, block name) or best weapon (purpose=weapon).', {
     block: z.string().optional(), purpose: z.string().optional(),
   });
-  actionDef('craft', 'craft', 'Craft item', 'Craft an item by name using inventory, or walk to an observed crafting table when the recipe needs one (turns toward the table automatically). Checks the inventory when a craft times out. Args: item, count.', {
+  actionDef('craft', 'craft', 'Craft item', 'Craft an item by name using the inventory 2x2 grid, or walk to an observed crafting table when the recipe needs one (turns toward the table automatically). Crafts one item at a time with a server window sync before and after each craft, clamps the count to the materials you have, recovers leftover items from the crafting grid, and reports real crafted, consumed, and left_in_grid counts. Args: item, count.', {
     item: z.string(), count: z.number().optional(),
+  });
+  actionDef('pillar_up', 'pillarUp', 'Build up with blocks', 'Build straight up by jumping and placing a block under your feet, one block at a time (1..8). Uses a full block from the inventory (dirt, cobblestone, planks, or the item you name). Use it to reach a block above you or climb out of a hole. Args: blocks?, item?.', {
+    blocks: z.number().optional(), item: z.string().optional(),
   });
   actionDef('smelt', 'smelt', 'Smelt in furnace', 'Smelt/cook an item in an empty furnace, walking to an observed one when it is out of reach (turns toward it automatically); selects fuel from inventory and recovers leftover output, input, and fuel afterward. Args: item, count, fuel?.', {
     item: z.string(), count: z.number().optional(), fuel: z.string().optional(),

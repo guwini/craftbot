@@ -152,6 +152,7 @@ export const TOOL_ROLES: Record<string, 'player' | 'curator' | 'all'> = {
   eat: 'player',
   equip_best_tool: 'player',
   craft: 'player',
+  pillar_up: 'player',
   smelt: 'player',
   sleep: 'player',
   skills_run: 'player',

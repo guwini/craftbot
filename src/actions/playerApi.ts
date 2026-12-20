@@ -26,6 +26,15 @@ import {
 import type { ContainerItem, WorldMemory } from '../memory/worldMemory.js';
 import { ACTION_API_METHODS, type ApiMethod } from '../runtime/apiSurface.js';
 import { Humanizer } from './humanize.js';
+import {
+  clearCraftingGrid,
+  closeBotWindow,
+  craftOnceInWindow,
+  openCraftingTable,
+  recoverCraftingWindow,
+  syncBotWindow,
+  type CraftRecipe,
+} from './crafting.js';
 
 const { goals, Movements } = pathfinderPkg;
 type MovementsInstance = InstanceType<typeof Movements>;
@@ -66,6 +75,22 @@ const TOOL_MATERIALS: Array<[string, number]> = [
 const CONTAINER_BLOCKS = new Set([
   'chest', 'trapped_chest', 'ender_chest', 'barrel', 'hopper', 'dispenser', 'dropper',
 ]);
+
+const INTERACTIVE_BLOCK_NAMES = new Set([
+  'crafting_table', 'furnace', 'blast_furnace', 'smoker', 'anvil', 'chipped_anvil', 'damaged_anvil',
+  'enchanting_table', 'brewing_stand', 'beacon', 'lectern', 'loom', 'cartography_table',
+  'fletching_table', 'smithing_table', 'grindstone', 'stonecutter', 'composter', 'bell', 'respawn_anchor',
+]);
+
+interface PathfinderLike {
+  setMovements(movements: MovementsInstance): void;
+  goto(goal: unknown): Promise<void>;
+  setGoal(goal: unknown): void;
+  stop(): void;
+  thinkTimeout: number;
+  tickTimeout: number;
+  searchRadius: number;
+}
 
 const SMELT_RECIPES: Record<string, string> = {
   raw_iron: 'iron_ingot',
@@ -161,7 +186,7 @@ const FAILURE_SUGGESTIONS: Record<string, string> = {
   place_timeout: 'Retry once; if it fails again, choose a different spot.',
   dig_timeout: 'Check the tool and try again; some blocks need the right tool.',
   goal_not_observed: 'Look toward the place first, or use an observed handle or saved waypoint.',
-  no_path: 'Try a closer visible spot or waypoint. For a one-block step, use move with jump=true.',
+  no_path: 'Try a closer visible spot or waypoint. For a block above you, move to higher ground or use pillar_up. For a one-block step, use move with jump=true.',
   waypoint_not_found: 'List saved waypoints with memory_waypoints.',
   inventory_full: 'Store or drop items to free inventory slots.',
   container_empty: 'Pick a container that has items.',
@@ -184,9 +209,20 @@ const FAILURE_SUGGESTIONS: Record<string, string> = {
   missing_ingredients: 'Gather the missing materials first; check inventory().',
   no_recipe: 'Check the item name; this item has no crafting recipe.',
   crafting_table_not_found: 'Look around for a crafting table or place one nearby.',
-  craft_timeout: 'Check inventory(); the craft may have finished on the server.',
-  craft_incomplete: 'Check inventory() and craft the remaining amount if needed.',
+  craft_timeout: 'Check inventory() and the crafting grid; the craft may have finished on the server.',
+  craft_incomplete: 'Check inventory() and the crafting grid, then craft the remaining amount if needed.',
   craft_failed: 'Check inventory() and the recipe, then retry.',
+  crafting_grid_blocked: 'Move leftover items out of the crafting grid, then retry.',
+  craft_table_open_failed: 'Move closer to the crafting table, check line of sight, then retry.',
+  ingredient_placement_failed: 'Check the crafting grid and inventory, then retry.',
+  ingredient_placement_failed_note: 'Check the crafting grid and inventory, then retry.',
+  craft_not_consumed: 'The result slot did not clear. Check inventory() and the crafting grid before retrying.',
+  craft_click_failed: 'Check the window state and retry.',
+  pillar_blocked: 'You need free space above your head to build up.',
+  pillar_place_failed: 'Check that a solid block is under you and a full block item is in the inventory.',
+  pillar_jump_failed: 'Move to open ground and retry pillar_up.',
+  pillar_failed: 'Check your footing and the block item, then retry.',
+  no_pillar_block: 'Carry a full block such as dirt, cobblestone, or planks to build up.',
   no_smelt_recipe: 'Check the item name; it cannot be smelted or cooked.',
   missing_fuel: 'Get fuel such as coal, charcoal, or planks.',
   not_a_fuel: 'Use coal, charcoal, planks, wood, or another known fuel.',
@@ -535,7 +571,7 @@ export class PlayerApi {
   }
 
   lookAround(args: Args = {}, ctx?: JobContext | null): Promise<Record<string, unknown>> {
-    return this.perception.lookAround({ restore_view: args.restore_view === true }, ctx);
+    return this.perception.lookAround({ restore_view: args.restore_view === true, refresh: args.refresh === true }, ctx);
   }
 
   scan(name: string, radius?: number, limit?: number): Record<string, unknown> {
@@ -726,26 +762,38 @@ export class PlayerApi {
     let eye = this.eyePosition(bot);
     let dist = distance(eye, center);
     let approach: Record<string, unknown> | null = null;
-    if (dist > maxReach + 0.01) {
-      // Dig is a trusted built-in: walk into reach first, then apply the normal
-      // reach and line-of-sight checks from the new position.
-      const walk = await this.goto({ target: args.target, range: 1 }, ctx);
+    const inReachNow = dist <= maxReach + 0.01;
+    const visibleNow = this.perception.hasLineOfSightToBlock(pos);
+    if (!inReachNow || !visibleNow) {
+      // Dig is a trusted built-in: walk to a position with reach and line of
+      // sight first, then apply the normal checks from the new position.
       const above = center.y > eye.y;
+      const walk = await this.goto({ target: args.target, range: 1 }, ctx);
       approach = {
         attempted: true,
         ok: walk.ok === true,
         reason: walk.reason ?? null,
         ...(typeof walk.detail === 'string' ? { detail: walk.detail } : {}),
+        ...(inReachNow ? {} : { walked_closer: walk.ok === true }),
       };
       if (!walk.ok) {
-        return this.failure(before, 'out_of_reach', {
+        const stillOut = dist > maxReach + 0.01;
+        return this.failure(before, stillOut ? 'out_of_reach' : 'not_visible', {
           distance: round1(dist),
           max: maxReach,
           approach,
-          ...(above ? { above: true } : {}),
-          suggest: above
-            ? 'Could not walk into reach. Move to a higher place beside the block or build up to it first. If the gap is one block, walk into the step with jump=true.'
-            : 'Could not walk into reach. Try goto with a closer spot, then dig again.',
+          ...(stillOut && above ? { above: true } : {}),
+          ...this.withPosition({}, pos),
+          ...(stillOut
+            ? {
+                suggest: above
+                  ? 'Could not walk into reach. Move to a higher place beside the block, or use pillar_up to build up to it, then dig again. If the gap is one block, walk into the step with jump=true.'
+                  : 'Could not walk into reach. Try goto with a closer spot, then dig again.',
+              }
+            : {
+                note: 'Line of sight to the block is still blocked by another block.',
+                suggest: 'Move to a side where the block is visible, then dig again.',
+              }),
         });
       }
       eye = this.eyePosition(bot);
@@ -758,7 +806,7 @@ export class PlayerApi {
           approach,
           ...(aboveNow ? { above: true } : {}),
           suggest: aboveNow
-            ? 'Walked closer, but the block is still above you and out of reach. Move to a higher place beside it or build up to it first. Jumping in place will not help.'
+            ? 'Walked closer, but the block is still above you and out of reach. Move to a higher place beside it, or use pillar_up to build up to it. Jumping in place will not help.'
             : 'Walked closer, but the block is still out of reach. Use goto with a smaller range or move to a better spot.',
         });
       }
@@ -779,6 +827,7 @@ export class PlayerApi {
         ...this.withPosition({}, pos),
         ...(approach ? { approach } : {}),
         note: 'Line of sight to the block is blocked by another block.',
+        suggest: 'Move to a side where the block is visible, then dig again.',
       });
     }
     const face = this.blockFaceToward(bot, pos);
@@ -842,19 +891,33 @@ export class PlayerApi {
         this.perception.markBlockObserved(pos, afterBlock.name);
       }
       // Pick up the drop that landed near the broken block (best effort).
+      // Look down at the block's base first so a drop on the ground enters
+      // the field of view instead of staying unseen behind the old dig face.
       let collected = 0;
       let collectReason: string | null = null;
+      let dropsSeen = 0;
       if (removed && args.collect !== false) {
         try {
-          await delay(120, ctx);
+          try {
+            await this.lookAtPoint(bot, { x: center.x, y: pos.y - 0.5, z: center.z }, ctx);
+          } catch (error) {
+            if (error instanceof Interrupt) throw error;
+          }
+          await delay(220, ctx);
           this.perception.refresh(true);
           const nearDrops = this.perception.observed
-            .listEntities(this.perception.dimension(), { inViewOnly: true, limit: 20 })
-            .filter((record) => record.kind === 'item' && distance(pos, record) <= 4.5);
+            .listEntities(this.perception.dimension(), { limit: 60 })
+            .filter((record) => record.kind === 'item'
+              && distance(pos, record) <= 4.5
+              && (record.in_view || record.last_seen_ago_s <= 10));
+          dropsSeen = nearDrops.length;
           if (nearDrops.length > 0) {
             const pick = await this.collectDrops({ radius: 4.5 }, ctx);
             collected = Number(pick.collected ?? 0);
             if (!pick.ok) collectReason = String(pick.reason ?? 'collect_failed');
+            else if (collected < nearDrops.length) {
+              collectReason = typeof pick.note === 'string' ? pick.note : 'Some drops were not collected.';
+            }
           }
         } catch (error) {
           if (error instanceof Interrupt) throw error;
@@ -866,8 +929,9 @@ export class PlayerApi {
         target: handle,
         face: face.name,
         collected,
-        ...(approach ? { approach, walked_closer: true } : {}),
-        ...(collectReason ? { collect_note: `Could not collect the drop (${collectReason}).` } : {}),
+        ...(dropsSeen > 0 ? { drops_nearby: dropsSeen } : {}),
+        ...(approach ? { approach, walked_closer: approach.ok === true } : {}),
+        ...(collectReason ? { collect_note: `Could not collect every drop (${collectReason}).` } : {}),
         ...this.withPosition({}, pos),
       });
     } catch (error) {
@@ -1635,6 +1699,83 @@ export class PlayerApi {
     return movements;
   }
 
+  private pathfinder(bot: Bot): PathfinderLike | null {
+    return (bot as unknown as { pathfinder?: PathfinderLike }).pathfinder ?? null;
+  }
+
+  private stopPathfinder(bot: Bot): void {
+    const pf = this.pathfinder(bot);
+    if (!pf) return;
+    try {
+      // stop() then setGoal(null): resetPath calls stop() and clears the
+      // stopPathing flag, so the next goto starts clean.
+      pf.stop();
+      pf.setGoal(null);
+      bot.clearControlStates();
+    } catch {
+      // no-op
+    }
+  }
+
+  private isInteractiveBlock(name: string): boolean {
+    if (CONTAINER_BLOCKS.has(name)) return true;
+    if (INTERACTIVE_BLOCK_NAMES.has(name)) return true;
+    return name.endsWith('_bed')
+      || name.endsWith('_door')
+      || name.endsWith('_sign')
+      || name.endsWith('_shulker_box')
+      || name.endsWith('_trapdoor')
+      || name.endsWith('_fence_gate');
+  }
+
+  /** Run the pathfinder to a goal, stopping cleanly after repeated stuck resets. */
+  private async travelToGoal(
+    bot: Bot,
+    goal: unknown,
+    timeoutMs: number,
+    ctx?: JobContext | null,
+  ): Promise<{ ok: boolean; detail: string | null; stuckResets: number }> {
+    const pf = this.pathfinder(bot);
+    if (!pf) return { ok: false, detail: 'pathfinder_unavailable', stuckResets: 0 };
+    let stuckResets = 0;
+    let lastStuckPos: Vec3 | null = null;
+    const onAbort = (): void => this.stopPathfinder(bot);
+    const onPathReset = (reason: unknown): void => {
+      // Pathfinder resets a stuck path and re-plans on the next tick. Allow a
+      // few re-plans at the same spot (for example a hill step the bot needs
+      // to jump); stop only after repeated stuck resets without progress.
+      if (reason !== 'stuck') return;
+      const p = bot.entity.position;
+      if (!lastStuckPos || distance(p, lastStuckPos) > 1.0) {
+        lastStuckPos = p.clone();
+        stuckResets = 1;
+        return;
+      }
+      stuckResets += 1;
+      if (stuckResets > 2) {
+        try {
+          pf.stop();
+          pf.setGoal(null);
+        } catch {
+          // no-op
+        }
+      }
+    };
+    if (ctx) ctx.signal.addEventListener('abort', onAbort, { once: true });
+    bot.on('path_reset' as never, onPathReset as never);
+    try {
+      await raceAbort(withTimeout(pf.goto(goal as never), timeoutMs, 'goto_timeout'), ctx);
+      return { ok: true, detail: null, stuckResets };
+    } catch (error) {
+      this.stopPathfinder(bot);
+      if (error instanceof Interrupt) throw error;
+      return { ok: false, detail: errorMessage(error), stuckResets };
+    } finally {
+      if (ctx) ctx.signal.removeEventListener('abort', onAbort);
+      bot.removeListener('path_reset' as never, onPathReset as never);
+    }
+  }
+
   async goto(args: Args, ctx?: JobContext | null): Promise<ActionResult> {
     throwIfInterrupted(ctx);
     const bot = this.bot();
@@ -1698,140 +1839,136 @@ export class PlayerApi {
         });
       }
     }
-    const pf = (bot as Bot & { pathfinder?: { setMovements(m: MovementsInstance): void; goto(goal: unknown): Promise<void>; setGoal(goal: unknown): void; stop(): void; thinkTimeout: number; tickTimeout: number } }).pathfinder;
+    const pf = this.pathfinder(bot);
     if (!pf) return this.failure(before, 'pathfinder_unavailable');
-    const targetAbove = resolved.kind === 'block' && this.blockCenter(resolved.destination).y > this.eyePosition(bot).y;
-    const stopPathfinder = (): void => {
-      try {
-        pf.setGoal(null);
-        pf.stop();
-        bot.clearControlStates();
-      } catch {
-        // no-op
-      }
-    };
-    let stuckResets = 0;
-    let lastStuckPos: Vec3 | null = null;
-    try {
-      const movements = this.configureMovements(bot, openDoors);
-      pf.setMovements(movements);
-      pf.thinkTimeout = 5000;
-      pf.tickTimeout = 40;
-      (pf as unknown as { searchRadius: number }).searchRadius = 48;
-      // Moving targets use GoalFollow so the path updates as they move.
-      const goal = followEntity
-        ? new goals.GoalFollow(followEntity as never, Math.max(0.8, range))
-        : new goals.GoalNear(Math.floor(resolved.destination.x), Math.floor(resolved.destination.y), Math.floor(resolved.destination.z), range);
-      const timeoutMs = Math.min(30000, Math.max(10000, Math.round(distance(bot.entity.position, resolved.destination) * 1200 + 5000)));
-      const onAbort = (): void => stopPathfinder();
-      const onPathReset = (reason: unknown): void => {
-        // Pathfinder resets a stuck path and re-plans on the next tick. Allow a
-        // few re-plans at the same spot (for example a hill step the bot needs
-        // to jump); stop only after repeated stuck resets without progress.
-        if (reason !== 'stuck') return;
-        const p = bot.entity.position;
-        if (!lastStuckPos || distance(p, lastStuckPos) > 1.0) {
-          lastStuckPos = p.clone();
-          stuckResets = 1;
-          return;
-        }
-        stuckResets += 1;
-        if (stuckResets > 2) stopPathfinder();
-      };
-      if (ctx) ctx.signal.addEventListener('abort', onAbort, { once: true });
-      bot.on('path_reset' as never, onPathReset as never);
-      try {
-        await raceAbort(withTimeout(pf.goto(goal as never), timeoutMs, 'goto_timeout'), ctx);
-      } finally {
-        if (ctx) ctx.signal.removeEventListener('abort', onAbort);
-        bot.removeListener('path_reset' as never, onPathReset as never);
-      }
+    const movements = this.configureMovements(bot, openDoors);
+    pf.setMovements(movements);
+    pf.thinkTimeout = 5000;
+    pf.tickTimeout = 40;
+    pf.searchRadius = 48;
+    const destination = resolved.destination;
+    const destFloored = new Vec3(Math.floor(destination.x), Math.floor(destination.y), Math.floor(destination.z));
+    const maxReach = this.config.limits.max_reach;
+    const targetAbove = resolved.kind === 'block' && this.blockCenter(destination).y > this.eyePosition(bot).y;
+    const liveBlockName = resolved.kind === 'block' ? bot.blockAt(destFloored)?.name ?? null : null;
+    const interactive = Boolean(liveBlockName && this.isInteractiveBlock(liveBlockName));
+    // Blocks use GoalLookAtBlock: it finds a walkable cell with clear line of
+    // sight and reach, instead of requiring the bot's feet next to the block.
+    // Tables, containers, and beds first try GoalGetToBlock (stand adjacent).
+    const makeBlockGoal = (touch: boolean): unknown => (touch
+      ? new goals.GoalGetToBlock(destFloored.x, destFloored.y, destFloored.z)
+      : new goals.GoalLookAtBlock(destFloored, bot.world, { reach: maxReach + 0.5, entityHeight: 1.6 }));
+    const attempts: unknown[] = [];
+    if (followEntity) {
+      attempts.push(new goals.GoalFollow(followEntity as never, Math.max(0.8, range)));
+    } else if (resolved.kind === 'block') {
+      if (interactive) attempts.push(makeBlockGoal(true));
+      attempts.push(makeBlockGoal(false));
+    } else {
+      attempts.push(new goals.GoalNear(destFloored.x, destFloored.y, destFloored.z, range));
+    }
+    const timeoutMs = Math.min(30000, Math.max(8000, Math.round(distance(bot.entity.position, destination) * 1200 + 5000)));
+    const evaluate = (candidate: unknown) => {
       const now = bot.entity.position;
       const liveEntity = resolved.entityHandle ? this.perception.resolveEntitySnapshot(resolved.entityHandle, false) : null;
-      const goalPos: Vec3Like = liveEntity ? liveEntity.entity.position : resolved.destination;
+      const goalPos: Vec3Like = liveEntity ? liveEntity.entity.position : destination;
       const remaining = distance(now, goalPos);
-      // pathfinder resolves goto() without moving when no path exists and the
-      // start node is already the closest node. Verify arrival so an
-      // unreachable goal fails cleanly instead of looking like success.
+      const isEnd = (p: Vec3): boolean => (candidate as unknown as { isEnd(node: unknown): boolean }).isEnd(p);
       const floored = now.floored();
-      const reachedGoal = (p: Vec3): boolean => (goal as unknown as { isEnd(node: unknown): boolean }).isEnd(p);
+      const atNode = isEnd(floored) || isEnd(floored.offset(0, 1, 0));
+      const inDigReach = resolved.kind === 'block'
+        && distance(this.eyePosition(bot), this.blockCenter(destination)) <= maxReach + 0.01
+        && this.perception.hasLineOfSightToBlock(destination);
+      const withinRange = distance(now, destination) <= range + 0.01;
       const arrived = followEntity
-        ? remaining <= range + 2.0
-        : reachedGoal(floored) || reachedGoal(floored.offset(0, 1, 0));
-      if (!arrived) {
-        stopPathfinder();
-        const inDigReach = resolved.kind === 'block'
-          && distance(this.eyePosition(bot), this.blockCenter(resolved.destination)) <= this.config.limits.max_reach + 0.01
-          && this.perception.hasLineOfSightToBlock(resolved.destination);
-        return this.failure(before, 'no_path', {
-          target: resolved.label,
-          remaining_blocks: round1(remaining),
-          ...(targetAbove ? { above: true } : {}),
-          ...(inDigReach ? { in_dig_reach: true } : {}),
-          ...(stuckResets > 0 ? { stuck_resets: stuckResets } : {}),
-          note: inDigReach
+        ? atNode || remaining <= range + 0.5
+        : resolved.kind === 'block'
+          ? atNode || inDigReach
+          : atNode || remaining <= range + 0.75;
+      return { now, liveEntity, remaining, inDigReach, withinRange, arrived };
+    };
+    const noPathFailure = (detail: string | null, stuckResets: number): ActionResult => {
+      const here = bot.entity.position;
+      const remaining = distance(here, destination);
+      const inDigReach = resolved.kind === 'block'
+        && distance(this.eyePosition(bot), this.blockCenter(destination)) <= maxReach + 0.01
+        && this.perception.hasLineOfSightToBlock(destination);
+      return this.failure(before, 'no_path', {
+        ...(detail ? { detail } : {}),
+        target: resolved.label,
+        remaining_blocks: round1(remaining),
+        search_radius: 48,
+        open_doors: openDoors,
+        ...(targetAbove ? { above: true } : {}),
+        ...(inDigReach ? { in_dig_reach: true } : {}),
+        ...(stuckResets > 0 ? { stuck_resets: stuckResets } : {}),
+        note: resolved.entityHandle
+          ? 'The target may have moved out of reach or behind an obstacle.'
+          : inDigReach
             ? 'The block is already within dig reach and line of sight. You can dig it from here; no walk is needed.'
             : targetAbove
-              ? 'The block is above you and no walkable position is within reach. Move to a higher place beside it or build up to it first. If the gap is one block, walk into the step with jump=true.'
-              : 'No reachable position was found near the goal. Try a closer visible spot, another observed handle, or a waypoint.',
-        });
-      }
-      try {
-        bot.clearControlStates();
-      } catch {
-        // no-op
-      }
-      const lookPoint: Vec3Like = liveEntity
-        ? {
-            x: liveEntity.entity.position.x,
-            y: liveEntity.entity.position.y + Math.max(0.3, Number((liveEntity.entity as BotEntity & { height?: number }).height ?? 1.8) * 0.6),
-            z: liveEntity.entity.position.z,
-          }
-        : resolved.lookPoint;
-      // Face the destination on arrival so the next action does not start blind.
-      if (distance(this.eyePosition(bot), lookPoint) > 0.75) {
-        await this.lookAtPoint(bot, lookPoint, ctx);
-      }
-      return this.finish(before, true, null, {
-        target: resolved.label,
-        reached: remaining <= range + 2.0,
-        remaining_blocks: round1(remaining),
-        ...(resolved.entityHandle ? { followed: true } : {}),
-        open_doors: openDoors,
+              ? 'The block is above you and no walkable position is within reach. Move to a higher place beside it, or use pillar_up to build up to it first.'
+              : 'No route was found from here to the goal. Try a closer visible spot, another observed handle, or a waypoint.',
+        ...(this.config.perception.mode !== 'strict'
+          ? { position: roundVec(here, 1), bot_position: roundVec(here, 1), goal_position: roundVec(destination, 1) }
+          : {}),
       });
-    } catch (error) {
-      stopPathfinder();
-      if (error instanceof Interrupt) throw error;
-      const msg = errorMessage(error);
-      if (/no path|noPath|timeout|timed out|stuck|stopped|goal was changed/i.test(msg)) {
-        const here = bot.entity.position;
-        const remaining = distance(here, resolved.destination);
-        const inDigReach = resolved.kind === 'block'
-          && distance(this.eyePosition(bot), this.blockCenter(resolved.destination)) <= this.config.limits.max_reach + 0.01
-          && this.perception.hasLineOfSightToBlock(resolved.destination);
-        return this.failure(before, 'no_path', {
-          detail: msg,
-          target: resolved.label,
-          remaining_blocks: round1(remaining),
-          search_radius: 48,
-          open_doors: openDoors,
-          ...(targetAbove ? { above: true } : {}),
-          ...(inDigReach ? { in_dig_reach: true } : {}),
-          ...(stuckResets > 0 ? { stuck_resets: stuckResets } : {}),
-          note: resolved.entityHandle
-            ? 'The target may have moved out of reach or behind an obstacle.'
-            : inDigReach
-              ? 'The block is already within dig reach and line of sight. You can dig it from here; no walk is needed.'
-              : targetAbove
-                ? 'The block is above you and no walkable position is within reach. Move to a higher place beside it or build up to it first. If the gap is one block, walk into the step with jump=true.'
-                : 'No route was found from here to the goal. Try a closer visible spot, another observed handle, or a waypoint.',
-          ...(this.config.perception.mode !== 'strict'
-            ? { position: roundVec(here, 1), bot_position: roundVec(here, 1), goal_position: roundVec(resolved.destination, 1) }
-            : {}),
-        });
+    };
+    let travel: { ok: boolean; detail: string | null; stuckResets: number } = { ok: false, detail: null, stuckResets: 0 };
+    let evalResult: ReturnType<typeof evaluate> | null = null;
+    try {
+      for (const candidate of attempts) {
+        throwIfInterrupted(ctx);
+        this.stopPathfinder(bot);
+        travel = await this.travelToGoal(bot, candidate, timeoutMs, ctx);
+        if (!travel.ok) continue;
+        evalResult = evaluate(candidate);
+        if (evalResult.arrived) break;
+        this.stopPathfinder(bot);
       }
-      return this.failure(before, 'goto_failed', { detail: msg, target: resolved.label });
+    } catch (error) {
+      this.stopPathfinder(bot);
+      if (error instanceof Interrupt) throw error;
+      return this.failure(before, 'goto_failed', { detail: errorMessage(error), target: resolved.label });
     }
+    if (!travel.ok || !evalResult || !evalResult.arrived) {
+      this.stopPathfinder(bot);
+      if (travel.detail === 'pathfinder_unavailable') return this.failure(before, 'pathfinder_unavailable');
+      const detail = travel.ok ? (travel.detail ?? 'goto ended outside the goal') : (travel.detail ?? 'no_path');
+      if (!/no path|noPath|timeout|timed out|stuck|stopped|goal was changed|outside the goal/i.test(detail)) {
+        return this.failure(before, 'goto_failed', { detail, target: resolved.label });
+      }
+      return noPathFailure(detail, travel.stuckResets);
+    }
+    const { liveEntity, remaining, inDigReach, withinRange } = evalResult;
+    try {
+      bot.clearControlStates();
+    } catch {
+      // no-op
+    }
+    const lookPoint: Vec3Like = liveEntity
+      ? {
+          x: liveEntity.entity.position.x,
+          y: liveEntity.entity.position.y + Math.max(0.3, Number((liveEntity.entity as BotEntity & { height?: number }).height ?? 1.8) * 0.6),
+          z: liveEntity.entity.position.z,
+        }
+      : resolved.lookPoint;
+    // Face the destination on arrival so the next action does not start blind.
+    if (distance(this.eyePosition(bot), lookPoint) > 0.75) {
+      try {
+        await this.lookAtPoint(bot, lookPoint, ctx);
+      } catch (error) {
+        if (error instanceof Interrupt) throw error;
+      }
+    }
+    return this.finish(before, true, null, {
+      target: resolved.label,
+      reached: resolved.kind === 'block' ? withinRange : true,
+      ...(resolved.kind === 'block' ? { in_dig_reach: inDigReach, within_requested_range: withinRange } : {}),
+      remaining_blocks: round1(remaining),
+      ...(resolved.entityHandle ? { followed: true } : {}),
+      open_doors: openDoors,
+    });
   }
 
   private inventorySignature(bot: Bot): string {
@@ -1851,44 +1988,45 @@ export class PlayerApi {
     }
     let collected = 0;
     const attempted = new Set<string>();
-    const skipped: Array<{ handle: string; reason: string }> = [];
+    const skipped: Array<{ handle: string; reason: string; detail?: string }> = [];
+    const deadline = Date.now() + 45000;
     try {
       for (let round = 0; round < 12; round += 1) {
+        throwIfInterrupted(ctx);
+        if (Date.now() >= deadline || this.freeInventorySlots(bot) === 0) break;
         this.perception.refresh(true);
-        const records = this.perception.observed.listEntities(this.perception.dimension(), { inViewOnly: true, limit: 40 });
+        const records = this.perception.observed.listEntities(this.perception.dimension(), { limit: 60 });
         const candidates = records
-          .filter((r) => r.kind === 'item' && distance(bot.entity.position, r) <= radius && !attempted.has(r.handle))
+          .filter((r) => r.kind === 'item'
+            && distance(bot.entity.position, r) <= radius
+            && !attempted.has(r.handle)
+            && (r.in_view || r.last_seen_ago_s <= 10))
           .sort((a, b) => distance(bot.entity.position, a) - distance(bot.entity.position, b));
         const candidate = candidates[0];
         if (!candidate) break;
         attempted.add(candidate.handle);
-        const snap = this.perception.resolveEntitySnapshot(candidate.handle, true);
-        if (!snap) continue;
-        const rawId = snap.rawId;
-        const invBefore = this.inventorySignature(bot);
-        const go = await this.goto({ target: candidate.handle, range: 0.8 }, ctx);
-        if (!go.ok) {
-          // Skip unreachable drops instead of failing the whole cleanup.
-          skipped.push({ handle: candidate.handle, reason: String(go.reason ?? 'goto_failed') });
-          this.perception.refresh(true);
+        const snap = this.perception.resolveEntitySnapshot(candidate.handle, false);
+        if (!snap) {
+          skipped.push({ handle: candidate.handle, reason: 'not_found' });
           continue;
         }
-        for (let i = 0; i < 25; i += 1) {
-          const stillThere = Boolean(bot.entities?.[rawId]);
-          const invChanged = this.inventorySignature(bot) !== invBefore;
-          if (!stillThere || invChanged) {
-            collected += 1;
-            break;
-          }
-          await delay(100, ctx);
+        const outcome = await this.pickUpDrop(bot, candidate.handle, snap.rawId, ctx);
+        if (outcome.collected) collected += 1;
+        else {
+          skipped.push({
+            handle: candidate.handle,
+            reason: outcome.reason ?? 'not_picked_up',
+            ...(outcome.detail ? { detail: outcome.detail } : {}),
+          });
         }
         this.perception.refresh(true);
       }
+      const reasonSummary = this.skippedSummary(skipped);
       const summary = collected === 0 && skipped.length === 0
         ? 'No visible dropped items found nearby.'
         : collected === 0
-          ? `Could not reach ${skipped.length} dropped item stack(s).`
-          : `Collected ${collected} dropped item stack(s).${skipped.length > 0 ? ` Skipped ${skipped.length} unreachable drop(s).` : ''}`;
+          ? `Could not pick up ${skipped.length} dropped item stack(s) (${reasonSummary}).`
+          : `Collected ${collected} dropped item stack(s).${skipped.length > 0 ? ` Skipped ${skipped.length} drop(s) (${reasonSummary}).` : ''}`;
       return this.finish(before, true, null, {
         collected,
         skipped: skipped.length,
@@ -1899,6 +2037,115 @@ export class PlayerApi {
       if (error instanceof Interrupt) throw error;
       return this.failure(before, 'collect_failed', { detail: errorMessage(error), collected });
     }
+  }
+
+  private skippedSummary(skipped: Array<{ reason: string }>): string {
+    const counts = new Map<string, number>();
+    for (const item of skipped) counts.set(item.reason, (counts.get(item.reason) ?? 0) + 1);
+    return [...counts.entries()].map(([reason, count]) => `${reason} x${count}`).join(', ');
+  }
+
+  /**
+   * Walk to a dropped item with the A* pathfinder (it routes around trees,
+   * walls, and steps), then wait for the pickup. Tries a nearby standing spot
+   * first, then a slightly wider one, and nudges toward the drop if needed.
+   */
+  private async pickUpDrop(
+    bot: Bot,
+    handle: string,
+    rawId: number,
+    ctx?: JobContext | null,
+  ): Promise<{ collected: boolean; reason?: string; detail?: string }> {
+    const pf = this.pathfinder(bot);
+    if (!pf) return { collected: false, reason: 'pathfinder_unavailable' };
+    const invBefore = this.inventorySignature(bot);
+    const picked = (): boolean => !bot.entities?.[rawId] || this.inventorySignature(bot) !== invBefore;
+    const liveEntity = (): BotEntity | null => {
+      const entity = bot.entities?.[rawId] ?? null;
+      return entity && entity.position ? entity : null;
+    };
+    const waitForPickup = async (ms: number): Promise<boolean> => {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        if (picked()) return true;
+        await delay(100, ctx);
+      }
+      return picked();
+    };
+    const refreshPos = (): Vec3 => {
+      const entity = liveEntity();
+      if (entity) return entity.position.clone();
+      const record = this.perception.observed.getEntity(handle);
+      return new Vec3(record?.x ?? bot.entity.position.x, record?.y ?? bot.entity.position.y, record?.z ?? bot.entity.position.z);
+    };
+    if (picked()) return { collected: true };
+    let dropPos = refreshPos();
+    try {
+      await this.lookAtPoint(bot, { x: dropPos.x, y: dropPos.y + 0.15, z: dropPos.z }, ctx);
+    } catch (error) {
+      if (error instanceof Interrupt) throw error;
+    }
+    if (await waitForPickup(150)) return { collected: true };
+    const movements = this.configureMovements(bot, true);
+    pf.setMovements(movements);
+    pf.thinkTimeout = 4000;
+    pf.tickTimeout = 40;
+    pf.searchRadius = 32;
+    let lastReason = 'no_path';
+    let lastDetail: string | null = null;
+    for (const range of [1.3, 1.7]) {
+      throwIfInterrupted(ctx);
+      if (picked()) return { collected: true };
+      dropPos = refreshPos();
+      const timeoutMs = Math.min(5000, Math.max(2500, Math.round(distance(bot.entity.position, dropPos) * 1000 + 1500)));
+      // GoalNear lets the pathfinder pick any walkable standing spot within
+      // range of the drop, so it walks around obstacles instead of trying to
+      // enter the drop's own block cell.
+      const goal = new goals.GoalNear(Math.floor(dropPos.x), Math.floor(dropPos.y), Math.floor(dropPos.z), range);
+      this.stopPathfinder(bot);
+      const travel = await this.travelToGoal(bot, goal, timeoutMs, ctx);
+      if (travel.ok) {
+        try {
+          bot.clearControlStates();
+        } catch {
+          // no-op
+        }
+        if (await waitForPickup(1200)) return { collected: true };
+        // Nudge toward the live drop: a short walk closes the last fraction
+        // of a block when the path ended just outside pickup range.
+        const entity = liveEntity();
+        if (entity) {
+          try {
+            await this.lookAtPoint(bot, { x: entity.position.x, y: entity.position.y + 0.15, z: entity.position.z }, ctx);
+            bot.setControlState('forward', true);
+            try {
+              if (await waitForPickup(400)) return { collected: true };
+            } finally {
+              bot.setControlState('forward', false);
+            }
+          } catch (error) {
+            try {
+              bot.setControlState('forward', false);
+            } catch {
+              // no-op
+            }
+            if (error instanceof Interrupt) throw error;
+          }
+        }
+        if (await waitForPickup(700)) return { collected: true };
+        lastReason = 'not_picked_up';
+        lastDetail = `Stopped ${round1(distance(bot.entity.position, refreshPos()))} blocks from the drop.`;
+        continue;
+      }
+      lastReason = /timeout|timed out/i.test(travel.detail ?? '') ? 'pickup_timeout' : 'no_path';
+      lastDetail = travel.detail;
+    }
+    try {
+      bot.clearControlStates();
+    } catch {
+      // no-op
+    }
+    return { collected: false, reason: lastReason, ...(lastDetail ? { detail: lastDetail } : {}) };
   }
 
   async eat(args: Args, ctx?: JobContext | null): Promise<ActionResult> {
@@ -2007,94 +2254,370 @@ export class PlayerApi {
     const count = asNumber(args.count) ?? 1;
     if (!Number.isInteger(count) || count < 1 || count > 256) return this.failure(before, 'invalid_count', { min: 1, max: 256 });
     let tableUsed = false;
-    let times = 0;
-    let resultPerCraft = 1;
+    let tableBlock: BotBlock | null = null;
+    let tableLooked = false;
+    let leftInGrid: Record<string, number> = {};
+    let craftsDone = 0;
     try {
-      let recipes = bot.recipesFor(itemData.id, null, count, null);
-      let tableBlock: BotBlock | null = null;
-      if (recipes.length === 0) {
-        const allRecipes = bot.recipesAll(itemData.id, null, true);
-        if (allRecipes.length === 0) return this.failure(before, 'no_recipe', { item: itemName });
+      if (bot.currentWindow) {
+        // A leftover container window blocks inventory and table clicks.
+        try {
+          bot.closeWindow(bot.currentWindow);
+        } catch {
+          // no-op
+        }
+        await delay(100, ctx);
+      }
+      const findTable = async (): Promise<BotBlock | 'walk_failed' | 'not_found'> => {
         const isTable = (name: string): boolean => name === 'crafting_table';
         let table = this.findReachableBlock(bot, isTable);
-        if (!table) {
-          const target = this.nearestObservedBlock(bot, isTable);
-          if (!target) {
+        if (table) return table;
+        const target = this.nearestObservedBlock(bot, isTable);
+        if (!target) return 'not_found';
+        const walk = await this.goto({ target: target.handle, range: 2 }, ctx);
+        if (!walk.ok) return 'walk_failed';
+        table = this.findReachableBlock(bot, isTable);
+        return table ?? 'not_found';
+      };
+      let recipes = bot.recipesFor(itemData.id, null, 1, null) as CraftRecipe[];
+      if (recipes.length === 0) {
+        const allRecipes = bot.recipesAll(itemData.id, null, true) as CraftRecipe[];
+        if (allRecipes.length === 0) return this.failure(before, 'no_recipe', { item: itemName });
+        const needsTable = allRecipes.some((recipe) => recipe.requiresTable === true);
+        const hasReachableTable = Boolean(this.findReachableBlock(bot, (name) => name === 'crafting_table'));
+        if (needsTable || hasReachableTable) {
+          const found = await findTable();
+          if (found === 'walk_failed') {
             return this.failure(before, 'crafting_table_not_found', {
               item: itemName,
-              note: 'No crafting table is in the observed map. Look around for one, then retry.',
-            });
-          }
-          // Walk to the observed table when it is out of reach.
-          const walk = await this.goto({ target: target.handle, range: 2 }, ctx);
-          if (!walk.ok) {
-            return this.failure(before, String(walk.reason ?? 'goto_failed'), {
-              item: itemName,
-              target: target.handle,
-              ...(walk.detail ? { detail: walk.detail } : {}),
               note: 'Could not walk to the observed crafting table.',
             });
           }
-          table = this.findReachableBlock(bot, isTable);
+          if (found === 'not_found') {
+            if (needsTable) {
+              return this.failure(before, 'crafting_table_not_found', {
+                item: itemName,
+                note: 'No crafting table is in reach or in the observed map. Look around for one, or place one nearby.',
+              });
+            }
+          } else {
+            tableBlock = found;
+            tableUsed = true;
+            recipes = bot.recipesFor(itemData.id, null, 1, tableBlock) as CraftRecipe[];
+          }
         }
-        if (!table) {
-          return this.failure(before, 'crafting_table_not_found', {
+        if (recipes.length === 0) {
+          const reference = allRecipes[0];
+          const inv = this.inventoryCounts(bot);
+          const missing = (reference?.delta ?? [])
+            .filter((delta) => delta.count < 0)
+            .map((delta) => {
+              const name = this.mcData.items[delta.id]?.name ?? String(delta.id);
+              return { item: name, needed: -delta.count, have: inv[name] ?? 0 };
+            });
+          return this.failure(before, 'missing_ingredients', {
             item: itemName,
-            note: 'A crafting table is observed but not within reach with clear line of sight.',
+            ...(tableUsed ? { table_used: true } : {}),
+            ...(missing.length > 0 ? { missing } : {}),
           });
         }
-        tableBlock = table;
-        recipes = bot.recipesFor(itemData.id, null, count, tableBlock);
-        tableUsed = true;
-        if (recipes.length === 0) return this.failure(before, 'missing_ingredients', { item: itemName, table_used: true });
       }
       const recipe = recipes[0];
-      resultPerCraft = Number((recipe.result as { count?: number } | undefined)?.count ?? 1);
-      times = Math.ceil(count / Math.max(1, resultPerCraft));
-      if (tableBlock) {
-        await this.lookAtPoint(bot, this.blockCenter(tableBlock.position as Vec3Like), ctx);
-        await this.humanizer.pause('action', ctx);
+      const resultPerCraft = Math.max(1, Number(recipe.result?.count ?? 1));
+      const wantedCrafts = Math.ceil(count / resultPerCraft);
+      // Clamp the number of crafts to the materials actually in the inventory.
+      const invStart = this.inventoryCounts(bot);
+      let maxCrafts = wantedCrafts;
+      for (const delta of recipe.delta ?? []) {
+        if (delta.count >= 0) continue;
+        const name = this.mcData.items[delta.id]?.name;
+        if (!name) continue;
+        maxCrafts = Math.min(maxCrafts, Math.floor((invStart[name] ?? 0) / (-delta.count)));
       }
-      await raceAbort(withTimeout(bot.craft(recipe, times, tableBlock ?? undefined), 20000, 'craft_timeout'), ctx);
-      await this.humanizer.pause('action', ctx);
-      return this.finish(before, true, null, {
+      if (maxCrafts <= 0) {
+        const missing = (recipe.delta ?? [])
+          .filter((delta) => delta.count < 0)
+          .map((delta) => {
+            const name = this.mcData.items[delta.id]?.name ?? String(delta.id);
+            return { item: name, needed: -delta.count, have: invStart[name] ?? 0 };
+          });
+        return this.failure(before, 'missing_ingredients', {
+          item: itemName,
+          ...(tableUsed ? { table_used: true } : {}),
+          ...(missing.length > 0 ? { missing } : {}),
+        });
+      }
+      const craftsPlanned = maxCrafts;
+      const gridSize = tableBlock ? 3 : 2;
+      if (tableBlock && !tableLooked) {
+        try {
+          await this.lookAtPoint(bot, this.blockCenter(tableBlock.position as Vec3Like), ctx);
+        } catch (error) {
+          if (error instanceof Interrupt) throw error;
+        }
+        tableLooked = true;
+      }
+      const totals = (extraInv: Record<string, number>): { crafted: number; consumed: Record<string, number> } => ({
+        crafted: Math.max(0, (extraInv[itemName] ?? 0) - (before?.inventory[itemName] ?? 0)),
+        consumed: this.inventoryNegativeDelta(before?.inventory ?? {}, extraInv),
+      });
+      const failWith = (reason: string, extra: Record<string, unknown> = {}): ActionResult => {
+        const { crafted, consumed } = totals(this.inventoryCounts(bot));
+        return this.failure(before, reason, {
+          item: itemName,
+          requested: count,
+          crafts_done: craftsDone,
+          crafts_planned: craftsPlanned,
+          expected_output: craftsPlanned * resultPerCraft,
+          crafted,
+          consumed,
+          left_in_grid: leftInGrid,
+          table_used: tableUsed,
+          ...extra,
+        });
+      };
+      for (let i = 0; i < craftsPlanned; i += 1) {
+        throwIfInterrupted(ctx);
+        await this.humanizer.pause('container', ctx);
+        const stepInvBefore = this.inventoryCounts(bot);
+        let tableWindow: BotWindow | null = null;
+        try {
+          let window: BotWindow = bot.inventory;
+          if (tableBlock) {
+            tableWindow = await openCraftingTable(bot, tableBlock, ctx);
+            if (!tableWindow) return failWith('craft_table_open_failed');
+            window = tableWindow;
+          }
+          await syncBotWindow(bot, window, ctx);
+          const step = await craftOnceInWindow(bot, recipe, window, gridSize, gridSize, ctx);
+          if (tableWindow) {
+            if (!step.ok) await clearCraftingGrid(bot, tableWindow, 9, ctx);
+            await closeBotWindow(bot, tableWindow, ctx);
+            tableWindow = null;
+          }
+          if (!step.ok) {
+            leftInGrid = await recoverCraftingWindow(bot, ctx);
+            // The server may have finished the craft even if a click timed out.
+            await delay(120, ctx);
+            await syncBotWindow(bot, bot.inventory, ctx);
+            const stepInvAfter = this.inventoryCounts(bot);
+            const gainedNow = Math.max(0, (stepInvAfter[itemName] ?? 0) - (stepInvBefore[itemName] ?? 0));
+            if (gainedNow > 0) {
+              craftsDone += 1;
+              continue;
+            }
+            leftInGrid = await recoverCraftingWindow(bot, ctx);
+            return failWith(step.reason ?? 'craft_failed', step.detail ? { detail: step.detail } : {});
+          }
+          await syncBotWindow(bot, bot.inventory, ctx);
+          await delay(60, ctx);
+          const stepInvAfter = this.inventoryCounts(bot);
+          const gained = Math.max(0, (stepInvAfter[itemName] ?? 0) - (stepInvBefore[itemName] ?? 0));
+          if (gained <= 0) {
+            leftInGrid = await recoverCraftingWindow(bot, ctx);
+            return failWith(step.uncertain ? 'craft_timeout' : 'craft_not_consumed');
+          }
+          craftsDone += 1;
+        } catch (error) {
+          if (tableWindow) await closeBotWindow(bot, tableWindow, ctx);
+          leftInGrid = await recoverCraftingWindow(bot, ctx);
+          await syncBotWindow(bot, bot.inventory, ctx);
+          if (error instanceof Interrupt) throw error;
+          const msg = errorMessage(error);
+          if (/missing ingredient/i.test(msg)) return failWith('missing_ingredients', { detail: msg });
+          return failWith(/timeout|timed out/i.test(msg) ? 'craft_timeout' : 'craft_failed', { detail: msg });
+        }
+      }
+      const { crafted, consumed } = totals(this.inventoryCounts(bot));
+      leftInGrid = await recoverCraftingWindow(bot, ctx);
+      const extra = {
         item: itemName,
         requested: count,
-        crafts: times,
-        expected_output: times * resultPerCraft,
+        crafted,
+        crafts: craftsDone,
+        crafts_planned: craftsPlanned,
+        expected_output: craftsPlanned * resultPerCraft,
+        consumed,
+        left_in_grid: leftInGrid,
         table_used: tableUsed,
-      });
+        ...(craftsPlanned < wantedCrafts ? { clamped_to_materials: true } : {}),
+      };
+      if (craftsPlanned < wantedCrafts) {
+        return this.failure(before, 'missing_ingredients', {
+          ...extra,
+          note: `Only enough materials for ${craftsDone} craft(s) (${craftsDone * resultPerCraft} ${itemName}). Check inventory() and gather more materials.`,
+        });
+      }
+      if (crafted < count || craftsDone < wantedCrafts) {
+        return this.failure(before, 'craft_incomplete', {
+          ...extra,
+          note: 'The craft finished with less output than expected. Check inventory() and the crafting grid.',
+        });
+      }
+      return this.finish(before, true, null, extra);
     } catch (error) {
       if (error instanceof Interrupt) throw error;
-      const msg = errorMessage(error);
-      if (/missing ingredient/i.test(msg)) return this.failure(before, 'missing_ingredients', { item: itemName });
-      if (/timeout|timed out/i.test(msg)) {
-        // The client may time out after the server already finished the craft.
-        const after = this.snapshot();
-        const gained = (after?.inventory[itemName] ?? 0) - (before?.inventory[itemName] ?? 0);
-        if (gained >= count) {
-          return this.finish(before, true, null, {
-            item: itemName,
-            requested: count,
-            crafts: times,
-            expected_output: times * resultPerCraft,
-            crafted: gained,
-            table_used: tableUsed,
-            note: 'The client timed out, but the inventory shows the craft finished.',
-          });
-        }
-        if (gained > 0) {
-          return this.failure(before, 'craft_incomplete', {
-            item: itemName,
-            requested: count,
-            crafted: gained,
-            table_used: tableUsed,
-            note: 'The craft timed out after making part of the request. Check inventory() and craft the rest if needed.',
-          });
-        }
-        return this.failure(before, 'craft_timeout', { item: itemName, table_used: tableUsed });
+      try {
+        leftInGrid = await recoverCraftingWindow(bot, ctx);
+      } catch (cleanupError) {
+        if (cleanupError instanceof Interrupt) throw cleanupError;
       }
-      return this.failure(before, 'craft_failed', { detail: msg, item: itemName });
+      const afterInv = this.inventoryCounts(bot);
+      const crafted = Math.max(0, (afterInv[itemName] ?? 0) - (before?.inventory[itemName] ?? 0));
+      const consumed = this.inventoryNegativeDelta(before?.inventory ?? {}, afterInv);
+      const msg = errorMessage(error);
+      return this.failure(before, /missing ingredient/i.test(msg) ? 'missing_ingredients' : /timeout|timed out/i.test(msg) ? 'craft_timeout' : 'craft_failed', {
+        detail: msg,
+        item: itemName,
+        requested: count,
+        crafted,
+        consumed,
+        left_in_grid: leftInGrid,
+        table_used: tableUsed,
+      });
+    }
+  }
+
+  /**
+   * Build straight up by jumping and placing a block under the bot's feet.
+   * Useful for blocks above reach or for climbing out of a hole.
+   */
+  async pillarUp(args: Args, ctx?: JobContext | null): Promise<ActionResult> {
+    throwIfInterrupted(ctx);
+    const bot = this.bot();
+    if (!bot) return this.notConnected();
+    const before = this.snapshot();
+    const requested = asNumber(args.blocks) ?? 1;
+    if (!Number.isInteger(requested) || requested < 1 || requested > 8) return this.failure(before, 'invalid_count', { min: 1, max: 8 });
+    const preferred = asString(args.item);
+    const unusable = new Set([
+      'sand', 'red_sand', 'suspicious_sand', 'gravel', 'suspicious_gravel', 'concrete_powder',
+      'anvil', 'chipped_anvil', 'damaged_anvil', 'chest', 'trapped_chest', 'ender_chest',
+      'crafting_table', 'furnace', 'blast_furnace', 'smoker', 'barrel', 'hopper', 'dispenser', 'dropper',
+    ]);
+    const blockedSuffixes = ['_bed', '_door', '_trapdoor', '_slab', '_stairs', '_fence', '_fence_gate', '_wall', '_sign', '_hanging_sign', '_torch', '_banner', '_button', '_pressure_plate', '_carpet', '_sapling', '_shulker_box'];
+    const pickBlock = (): BotItem | null => {
+      const items = (bot.inventory.items() as BotItem[]).filter((item) => {
+        if (unusable.has(item.name) || blockedSuffixes.some((suffix) => item.name.endsWith(suffix))) return false;
+        const data = this.mcData.blocksByName[item.name];
+        return Boolean(data && data.boundingBox === 'block');
+      });
+      if (preferred) return items.find((item) => item.name === preferred) ?? null;
+      const priority = ['dirt', 'cobblestone', 'cobbled_deepslate', 'stone', 'netherrack', 'dirt_path', 'coarse_dirt', 'rooted_dirt'];
+      for (const name of priority) {
+        const found = items.find((item) => item.name === name);
+        if (found) return found;
+      }
+      const planks = items.find((item) => item.name.endsWith('_planks') || item.name.endsWith('_log') || item.name.endsWith('_stem'));
+      return planks ?? items[0] ?? null;
+    };
+    let placed = 0;
+    let usedItem: string | null = null;
+    try {
+      for (let step = 0; step < requested; step += 1) {
+        throwIfInterrupted(ctx);
+        const item = pickBlock();
+        if (!item) {
+          if (placed === 0) {
+            return this.failure(before, preferred ? 'item_not_in_inventory' : 'no_pillar_block', {
+              ...(preferred ? { item: preferred } : {}),
+              note: 'Need a full block such as dirt, cobblestone, or planks in the inventory.',
+            });
+          }
+          break;
+        }
+        if (bot.heldItem?.name !== item.name) {
+          await this.humanizer.pause('action', ctx);
+          await raceAbort(bot.equip(item, 'hand'), ctx);
+        }
+        const feet = bot.entity.position;
+        const fx = Math.floor(feet.x);
+        const fy = Math.floor(feet.y);
+        const fz = Math.floor(feet.z);
+        const head1 = bot.blockAt(new Vec3(fx, fy + 1, fz));
+        const head2 = bot.blockAt(new Vec3(fx, fy + 2, fz));
+        const solidAt = (block: BotBlock | null): boolean => {
+          if (!block) return false;
+          const data = this.mcData.blocksByName[block.name];
+          return data ? data.boundingBox === 'block' : Boolean(block.boundingBox === 'block');
+        };
+        if (solidAt(head1) || solidAt(head2)) {
+          if (placed === 0) {
+            return this.failure(before, 'pillar_blocked', {
+              block: solidAt(head1) ? head1?.name ?? null : head2?.name ?? null,
+              note: 'There is not enough free space above your head to build up.',
+            });
+          }
+          break;
+        }
+        const reference = bot.blockAt(new Vec3(fx, fy - 1, fz));
+        if (!reference || !solidAt(reference)) {
+          if (placed === 0) return this.failure(before, 'pillar_place_failed', { note: 'No solid block under your feet to build from.' });
+          break;
+        }
+        const startY = feet.y;
+        const jumpDeadline = Date.now() + 1200;
+        bot.setControlState('jump', true);
+        let highEnough = false;
+        while (Date.now() < jumpDeadline) {
+          throwIfInterrupted(ctx);
+          await delay(25, ctx);
+          const p = bot.entity.position;
+          if (!bot.entity.onGround && p.y >= startY + 1.05) {
+            highEnough = true;
+            break;
+          }
+        }
+        if (!highEnough) {
+          bot.setControlState('jump', false);
+          if (placed === 0) return this.failure(before, 'pillar_jump_failed');
+          break;
+        }
+        try {
+          await raceAbort(withTimeout(bot.placeBlock(reference, new Vec3(0, 1, 0)), 3000, 'pillar_place_timeout'), ctx);
+        } catch (error) {
+          bot.setControlState('jump', false);
+          if (error instanceof Interrupt) throw error;
+          if (placed === 0) {
+            return this.failure(before, 'pillar_place_failed', { detail: errorMessage(error) });
+          }
+          break;
+        }
+        bot.setControlState('jump', false);
+        const landDeadline = Date.now() + 1500;
+        while (Date.now() < landDeadline) {
+          throwIfInterrupted(ctx);
+          if (bot.entity.onGround) break;
+          await delay(25, ctx);
+        }
+        bot.clearControlStates();
+        const newFeet = bot.entity.position;
+        const placedBlock = bot.blockAt(new Vec3(fx, fy, fz));
+        if (placedBlock && solidAt(placedBlock) && Math.floor(newFeet.y) > fy) {
+          placed += 1;
+          usedItem = item.name;
+          this.perception.markBlockObserved({ x: fx, y: fy, z: fz }, placedBlock.name);
+        } else {
+          if (placed === 0) return this.failure(before, 'pillar_place_failed');
+          break;
+        }
+      }
+      const here = bot.entity.position;
+      return this.finish(before, true, null, {
+        pillar_blocks: placed,
+        requested,
+        ...(usedItem ? { item: usedItem } : {}),
+        ...this.withPosition({}, { x: here.x, y: here.y, z: here.z }),
+      });
+    } catch (error) {
+      try {
+        bot.setControlState('jump', false);
+        bot.clearControlStates();
+      } catch {
+        // no-op
+      }
+      if (error instanceof Interrupt) throw error;
+      return this.failure(before, 'pillar_failed', { detail: errorMessage(error), pillar_blocks: placed });
     }
   }
 
@@ -2437,6 +2960,7 @@ export class PlayerApi {
       case 'eat': return this.eat(args, ctx);
       case 'equipBestTool': return this.equipBestTool(args, ctx);
       case 'craft': return this.craft(args, ctx);
+      case 'pillarUp': return this.pillarUp(args, ctx);
       case 'smelt': return this.smelt(args, ctx);
       case 'sleep': return this.sleep(args, ctx);
       case 'status': return this.status();

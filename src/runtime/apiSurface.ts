@@ -22,6 +22,7 @@ export const ACTION_API_METHODS = [
   'eat',
   'equipBestTool',
   'craft',
+  'pillarUp',
   'smelt',
   'sleep',
 ] as const;
